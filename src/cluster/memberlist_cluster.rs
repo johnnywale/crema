@@ -48,7 +48,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
@@ -81,6 +81,22 @@ type MemberlistDelegate = CompositeDelegate<
     memberlist::delegate::VoidDelegate<SmolStr, SocketAddr>, // P: Ping delegate
 >;
 
+/// Tag in the metadata of a node that is leaving on purpose.
+const LEAVING_TAG: &str = "leaving";
+
+/// How long memberlist keeps dead nodes in its list: practically forever.
+///
+/// memberlist-core (0.7.0 and still 0.8.5) can leave a wrong index behind when it
+/// drops dead nodes from the list. The next message about that node then panics
+/// with "index out of bounds" and stops the task that handles gossip.
+const KEEP_DEAD_NODES: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
+
+/// After this time a crashed node may come back under another address.
+const DEAD_NODE_RECLAIM_TIME: Duration = Duration::from_secs(15);
+
+/// How long to wait for another node to receive the leave announcement.
+const LEAVE_ANNOUNCEMENT_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Metadata broadcast via memberlist gossip.
 /// This is serialized and included in memberlist's node metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,6 +124,19 @@ impl RaftNodeMetadata {
     pub fn with_tag(mut self, key: &str, value: &str) -> Self {
         self.tags.insert(key.to_string(), value.to_string());
         self
+    }
+
+    /// Mark this node as leaving on purpose.
+    ///
+    /// Memberlist reports a crash and a voluntary leave in the same way, so a
+    /// node announces with this tag that it is about to leave.
+    fn set_leaving(&mut self) {
+        self.tags.insert(LEAVING_TAG.to_string(), String::new());
+    }
+
+    /// Check if this node announced that it is leaving.
+    fn is_leaving(&self) -> bool {
+        self.tags.contains_key(LEAVING_TAG)
     }
 
     /// Serialize metadata to bytes for memberlist
@@ -270,6 +299,9 @@ impl NodeRegistry {
                 node.metadata = metadata;
                 node.last_seen = Instant::now();
                 node.is_healthy = true;
+                // Under another name the node is a new member. The old one leaving
+                // must not remove it.
+                ml_to_raft.remove(&node.memberlist_id);
                 node.memberlist_id = memberlist_id.clone();
                 ml_to_raft.insert(memberlist_id, raft_id);
                 false // Not a new node
@@ -482,15 +514,23 @@ impl MemberlistEventDelegate {
         }
     }
 
-    fn handle_node_leave(&self, node_id: &SmolStr) {
+    fn handle_node_leave(&self, node_id: &SmolStr, meta: &[u8]) {
         if let Some(raft_id) = self.registry.get_raft_id(node_id) {
             if raft_id == self.this_node_id {
                 return;
             }
 
+            // Also forget a failed node, so that it joins as a new one when it is back
             self.registry.unregister(raft_id);
-            info!(raft_id, "Node left via memberlist");
-            let _ = self.event_tx.send(MemberlistEvent::NodeLeave { raft_id });
+            let announced = RaftNodeMetadata::from_bytes(meta).is_some_and(|m| m.is_leaving());
+            let event = if announced {
+                info!(raft_id, "Node left via memberlist");
+                MemberlistEvent::NodeLeave { raft_id }
+            } else {
+                warn!(raft_id, "Node failed via memberlist");
+                MemberlistEvent::NodeFailed { raft_id }
+            };
+            let _ = self.event_tx.send(event);
         }
     }
 
@@ -498,6 +538,10 @@ impl MemberlistEventDelegate {
         if let Some(metadata) = RaftNodeMetadata::from_bytes(meta) {
             if metadata.raft_id == self.this_node_id {
                 return;
+            }
+
+            if metadata.is_leaving() {
+                return; // The leave itself follows
             }
 
             self.registry.register(metadata.clone(), node_id.clone());
@@ -530,7 +574,7 @@ impl EventDelegate for MemberlistEventDelegate {
         node: Arc<memberlist::proto::NodeState<Self::Id, Self::Address>>,
     ) -> impl Future<Output = ()> + Send {
         let node_id = node.id().clone();
-        self.handle_node_leave(&node_id);
+        self.handle_node_leave(&node_id, node.meta());
         async {}
     }
 
@@ -549,22 +593,27 @@ impl EventDelegate for MemberlistEventDelegate {
 /// This metadata is broadcast to other nodes during gossip.
 pub struct MemberlistNodeDelegate {
     /// The local node's metadata (serialized)
-    local_meta: Meta,
+    local_meta: Arc<RwLock<Meta>>,
 }
 
 impl MemberlistNodeDelegate {
     fn new(metadata: RaftNodeMetadata) -> Self {
+        Self {
+            local_meta: Arc::new(RwLock::new(Self::encode(&metadata))),
+        }
+    }
+
+    fn encode(metadata: &RaftNodeMetadata) -> Meta {
         let bytes = metadata.to_bytes();
         // Meta has a max size of 512 bytes, our metadata should fit
-        let meta = Meta::try_from(bytes).unwrap_or_else(|e| {
+        Meta::try_from(bytes).unwrap_or_else(|e| {
             tracing::error!(
                 error = %e,
                 raft_id = metadata.raft_id,
                 "Failed to create memberlist Meta from RaftNodeMetadata, using empty"
             );
             Meta::empty()
-        });
-        Self { local_meta: meta }
+        })
     }
 }
 
@@ -572,7 +621,7 @@ impl MemberlistNodeDelegate {
 #[allow(clippy::manual_async_fn)]
 impl NodeDelegate for MemberlistNodeDelegate {
     fn node_meta(&self, _limit: usize) -> impl Future<Output = Meta> + Send {
-        let meta = self.local_meta.clone();
+        let meta = self.local_meta.read().clone();
         async move { meta }
     }
 
@@ -607,6 +656,8 @@ pub struct MemberlistCluster {
     event_rx: mpsc::UnboundedReceiver<MemberlistEvent>,
     event_tx: mpsc::UnboundedSender<MemberlistEvent>,
     memberlist: Option<Arc<Memberlist<Transport, MemberlistDelegate>>>,
+    /// The metadata this node gossips, shared with its node delegate
+    local_meta: Option<Arc<RwLock<Meta>>>,
 }
 
 impl MemberlistCluster {
@@ -626,6 +677,7 @@ impl MemberlistCluster {
             event_rx,
             event_tx,
             memberlist: None,
+            local_meta: None,
         }
     }
 
@@ -665,6 +717,7 @@ impl MemberlistCluster {
         // Create the node delegate for providing local metadata
         let local_metadata = RaftNodeMetadata::new(self.config.raft_id, self.config.raft_addr);
         let node_delegate = MemberlistNodeDelegate::new(local_metadata);
+        let local_meta = node_delegate.local_meta.clone();
 
         // Create the event delegate for handling join/leave/update events
         let event_delegate = MemberlistEventDelegate::new(
@@ -692,7 +745,9 @@ impl MemberlistCluster {
         }
 
         // Configure memberlist options
-        let ml_opts = Options::local();
+        let ml_opts = Options::local()
+            .with_gossip_to_the_dead_time(KEEP_DEAD_NODES)
+            .with_dead_node_reclaim_time(DEAD_NODE_RECLAIM_TIME);
 
         // Create memberlist
         let memberlist = Memberlist::with_delegate(delegate, transport_opts, ml_opts)
@@ -722,17 +777,31 @@ impl MemberlistCluster {
         }
 
         self.memberlist = Some(Arc::new(memberlist));
+        self.local_meta = Some(local_meta);
 
         Ok(())
     }
 
     /// Gracefully leave the cluster
+    ///
+    /// Call `shutdown` afterwards to stop the memberlist and free its address.
     pub async fn leave(&mut self) -> Result<(), MemberlistError> {
         info!(raft_id = self.config.raft_id, "Leaving memberlist cluster");
 
-        if let Some(memberlist) = self.memberlist.take() {
+        if let Some(memberlist) = &self.memberlist {
+            // Tell the others first that this is not a crash
+            if let Some(local_meta) = &self.local_meta {
+                let mut metadata =
+                    RaftNodeMetadata::new(self.config.raft_id, self.config.raft_addr);
+                metadata.set_leaving();
+                *local_meta.write() = MemberlistNodeDelegate::encode(&metadata);
+                if let Err(e) = memberlist.update_node(LEAVE_ANNOUNCEMENT_TIMEOUT).await {
+                    debug!(error = %e, "Could not announce leaving, others may see a failure");
+                }
+            }
+
             memberlist
-                .leave(std::time::Duration::from_secs(5))
+                .leave(Duration::from_secs(5))
                 .await
                 .map_err(|e| MemberlistError::TransportError(e.to_string()))?;
         }
@@ -946,6 +1015,17 @@ mod tests {
         assert_eq!(decoded.raft_addr, "127.0.0.1:9001".parse().unwrap());
         assert_eq!(decoded.tags.get("role"), Some(&"voter".to_string()));
         assert_eq!(decoded.tags.get("region"), Some(&"us-east".to_string()));
+    }
+
+    #[test]
+    fn test_renamed_node_survives_its_old_name() {
+        let registry = NodeRegistry::new();
+        let meta = RaftNodeMetadata::new(1, "127.0.0.1:9001".parse().unwrap());
+        registry.register(meta.clone(), "old".into());
+        registry.register(meta, "new".into());
+
+        assert_eq!(registry.get_raft_id(&"old".into()), None);
+        assert_eq!(registry.get_raft_id(&"new".into()), Some(1));
     }
 
     #[test]
@@ -1194,5 +1274,90 @@ mod tests {
         let info63 = decoded_leaders.get(&63).unwrap();
         assert_eq!(info63.leader_id, 200);
         assert_eq!(info63.epoch, 2000);
+    }
+
+    /// Start two connected nodes and return them once the first one sees the second.
+    async fn connected_pair() -> (MemberlistCluster, MemberlistCluster) {
+        let ports = crate::testing::allocate_ports(4);
+        let addr = |i: usize| SocketAddr::from(([127, 0, 0, 1], ports[i]));
+        let mut first = MemberlistCluster::new(MemberlistClusterConfig::new(1, addr(0), addr(1)));
+        let mut second = MemberlistCluster::new(
+            MemberlistClusterConfig::new(2, addr(2), addr(3)).with_seed_nodes(vec![addr(0)]),
+        );
+        first.start().await.unwrap();
+        second.start().await.unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(10), first.recv_event())
+            .await
+            .expect("the second node should join");
+        assert!(matches!(
+            event,
+            Some(MemberlistEvent::NodeJoin { raft_id: 2, .. })
+        ));
+        (first, second)
+    }
+
+    /// The next event that is not a metadata update.
+    async fn next_change(cluster: &mut MemberlistCluster) -> MemberlistEvent {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                match cluster.recv_event().await.unwrap() {
+                    MemberlistEvent::NodeUpdate { .. } => {}
+                    event => return event,
+                }
+            }
+        })
+        .await
+        .expect("the change should be noticed")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_voluntary_leave_is_reported_as_leave() {
+        let (mut first, mut second) = connected_pair().await;
+        second.leave().await.unwrap();
+        second.shutdown().await.unwrap();
+        let event = next_change(&mut first).await;
+        assert!(
+            matches!(event, MemberlistEvent::NodeLeave { raft_id: 2 }),
+            "{event:?}"
+        );
+        first.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_crash_is_reported_as_failure() {
+        let (mut first, mut second) = connected_pair().await;
+        second.shutdown().await.unwrap(); // Without leaving first
+        let event = next_change(&mut first).await;
+        assert!(
+            matches!(event, MemberlistEvent::NodeFailed { raft_id: 2 }),
+            "{event:?}"
+        );
+        first.shutdown().await.unwrap();
+    }
+
+    /// Dead nodes stay in memberlist's list, which must not keep them from coming
+    /// back under the same name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_node_can_come_back_after_a_leave_and_a_crash() {
+        let (mut first, mut second) = connected_pair().await;
+        let config = second.config.clone();
+        for leaves in [true, false, true, false] {
+            if leaves {
+                second.leave().await.unwrap();
+            }
+            second.shutdown().await.unwrap();
+            next_change(&mut first).await;
+
+            second = MemberlistCluster::new(config.clone());
+            second.start().await.unwrap();
+            let event = next_change(&mut first).await;
+            assert!(
+                matches!(event, MemberlistEvent::NodeJoin { raft_id: 2, .. }),
+                "{event:?}"
+            );
+            assert_eq!(second.members().len(), 2);
+        }
+        second.shutdown().await.unwrap();
+        first.shutdown().await.unwrap();
     }
 }

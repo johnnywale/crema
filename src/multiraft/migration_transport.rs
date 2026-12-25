@@ -5,16 +5,18 @@
 //! infrastructure rather than the NoOp placeholders.
 
 use crate::consensus::transport::RaftTransport;
-use crate::error::{Error, Result};
+use crate::error::{Error, NetworkError, Result};
 use crate::multiraft::migration::{TransferBatch, TransferEntry};
 use crate::multiraft::migration_orchestrator::{
     DataTransporter, MigrationCommand, MigrationRaftProposer,
 };
 use crate::multiraft::shard::ShardId;
+use crate::network::framing;
 use crate::network::rpc::{
-    Message, MigrationApplyRequest, MigrationApplyResponse, MigrationEntry, MigrationFetchRequest,
-    MigrationFetchResponse, MigrationProposalForward, MigrationProposalForwardResponse,
-    MigrationShardStatsRequest, MigrationShardStatsResponse,
+    decode_message, first_request_id, frame_message, Message, MigrationApplyRequest,
+    MigrationApplyResponse, MigrationEntry, MigrationFetchRequest, MigrationFetchResponse,
+    MigrationProposalForward, MigrationProposalForwardResponse, MigrationShardStatsRequest,
+    MigrationShardStatsResponse,
 };
 use crate::types::NodeId;
 
@@ -23,6 +25,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
@@ -59,24 +63,15 @@ impl<T> PendingRequest<T> {
 /// Real data transporter using RaftTransport for network communication.
 ///
 /// This implementation:
-/// - Uses the existing RaftTransport for sending/receiving messages
-/// - Handles request/response correlation via request IDs
+/// - Takes the node addresses from the existing RaftTransport
+/// - Opens a connection per request, on which the other node answers. The
+///   RaftTransport connections cannot carry an answer.
 /// - Provides timeout handling for stuck requests
-/// - Includes periodic garbage collection to prevent memory leaks from abandoned requests
 pub struct RpcDataTransporter {
     /// This node's ID.
     node_id: NodeId,
     /// The underlying transport.
     transport: Arc<RaftTransport>,
-    /// Pending fetch requests awaiting responses (with timestamps for GC).
-    pending_fetch:
-        RwLock<HashMap<u64, PendingRequest<oneshot::Sender<Result<MigrationFetchResponse>>>>>,
-    /// Pending apply requests awaiting responses (with timestamps for GC).
-    pending_apply:
-        RwLock<HashMap<u64, PendingRequest<oneshot::Sender<Result<MigrationApplyResponse>>>>>,
-    /// Pending stats requests awaiting responses (with timestamps for GC).
-    pending_stats:
-        RwLock<HashMap<u64, PendingRequest<oneshot::Sender<Result<MigrationShardStatsResponse>>>>>,
     /// Request ID counter.
     next_request_id: AtomicU64,
     /// Local shard accessor for applying batches.
@@ -87,10 +82,7 @@ impl std::fmt::Debug for RpcDataTransporter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RpcDataTransporter")
             .field("node_id", &self.node_id)
-            .field("pending_fetch_count", &self.pending_fetch.read().len())
-            .field("pending_apply_count", &self.pending_apply.read().len())
-            .field("pending_stats_count", &self.pending_stats.read().len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -128,6 +120,17 @@ pub trait ShardAccessor: Send + Sync + std::fmt::Debug {
     /// Apply entries to a local shard.
     async fn apply_entries(&self, shard_id: ShardId, entries: Vec<TransferEntry>) -> Result<u64>;
 
+    /// Apply client writes to a local shard, replacing older values.
+    ///
+    /// `apply_entries` may keep the entries the shard already has instead.
+    async fn overwrite_entries(
+        &self,
+        shard_id: ShardId,
+        entries: Vec<TransferEntry>,
+    ) -> Result<u64> {
+        self.apply_entries(shard_id, entries).await
+    }
+
     /// Get entry count for a shard.
     async fn get_entry_count(&self, shard_id: ShardId) -> Result<u64>;
 
@@ -141,9 +144,6 @@ impl RpcDataTransporter {
         Self {
             node_id,
             transport,
-            pending_fetch: RwLock::new(HashMap::new()),
-            pending_apply: RwLock::new(HashMap::new()),
-            pending_stats: RwLock::new(HashMap::new()),
             next_request_id: AtomicU64::new(1),
             shard_accessor: None,
         }
@@ -165,105 +165,52 @@ impl RpcDataTransporter {
         self.next_request_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Garbage collect stale pending requests to prevent memory leaks.
-    ///
-    /// This should be called periodically (e.g., every 60 seconds) to clean up
-    /// requests that have been abandoned due to network failures or bugs.
-    /// Returns the number of stale requests removed.
-    pub fn garbage_collect(&self) -> usize {
-        let mut removed = 0;
+    /// Send a request to another node and wait for its answer.
+    async fn request(&self, node_id: NodeId, request: Message) -> Result<Message> {
+        let addr = self
+            .transport
+            .get_peer(node_id)
+            .ok_or_else(|| Error::Config(format!("No address known for node {}", node_id)))?;
+        let framed = frame_message(&request)?;
 
-        // Clean up stale fetch requests
-        {
-            let mut pending = self.pending_fetch.write();
-            let before = pending.len();
-            pending.retain(|id, req| {
-                if req.is_stale() {
-                    tracing::warn!(
-                        request_id = id,
-                        age_secs = req.created_at.elapsed().as_secs(),
-                        "Garbage collecting stale fetch request"
-                    );
-                    false
-                } else {
-                    true
-                }
-            });
-            removed += before - pending.len();
-        }
+        tokio::time::timeout(RPC_TIMEOUT, async {
+            let mut stream = TcpStream::connect(addr).await.map_err(NetworkError::Io)?;
+            stream.write_all(&framed).await.map_err(NetworkError::Io)?;
 
-        // Clean up stale apply requests
-        {
-            let mut pending = self.pending_apply.write();
-            let before = pending.len();
-            pending.retain(|id, req| {
-                if req.is_stale() {
-                    tracing::warn!(
-                        request_id = id,
-                        age_secs = req.created_at.elapsed().as_secs(),
-                        "Garbage collecting stale apply request"
-                    );
-                    false
-                } else {
-                    true
-                }
-            });
-            removed += before - pending.len();
-        }
-
-        // Clean up stale stats requests
-        {
-            let mut pending = self.pending_stats.write();
-            let before = pending.len();
-            pending.retain(|id, req| {
-                if req.is_stale() {
-                    tracing::warn!(
-                        request_id = id,
-                        age_secs = req.created_at.elapsed().as_secs(),
-                        "Garbage collecting stale stats request"
-                    );
-                    false
-                } else {
-                    true
-                }
-            });
-            removed += before - pending.len();
-        }
-
-        if removed > 0 {
-            tracing::info!(removed, "Garbage collected stale transport requests");
-        }
-
-        removed
+            let data = framing::read_message(&mut stream)
+                .await
+                .map_err(NetworkError::Io)?;
+            Ok(decode_message(&data)?)
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
     }
 
-    /// Get the count of pending requests (for monitoring).
-    pub fn pending_count(&self) -> (usize, usize, usize) {
-        (
-            self.pending_fetch.read().len(),
-            self.pending_apply.read().len(),
-            self.pending_stats.read().len(),
-        )
+    /// Get the entry count and size of a shard on another node.
+    async fn request_stats(
+        &self,
+        node_id: NodeId,
+        shard_id: ShardId,
+    ) -> Result<MigrationShardStatsResponse> {
+        let request = MigrationShardStatsRequest::new(self.next_request_id(), shard_id);
+        match self
+            .request(node_id, Message::MigrationShardStatsRequest(request))
+            .await?
+        {
+            Message::MigrationShardStatsResponse(resp) if resp.success => Ok(resp),
+            Message::MigrationShardStatsResponse(resp) => Err(Error::RemoteError(
+                resp.error.unwrap_or_else(|| "Unknown error".to_string()),
+            )),
+            _ => Err(unexpected_response()),
+        }
     }
 
-    /// Handle an incoming migration message (called by message handler).
+    /// Answer a migration request from another node with this node's shard accessor.
     pub async fn handle_message(&self, msg: Message) -> Option<Message> {
         match msg {
             Message::MigrationFetchRequest(req) => Some(self.handle_fetch_request(req).await),
-            Message::MigrationFetchResponse(resp) => {
-                self.handle_fetch_response(resp);
-                None
-            }
             Message::MigrationApplyRequest(req) => Some(self.handle_apply_request(req).await),
-            Message::MigrationApplyResponse(resp) => {
-                self.handle_apply_response(resp);
-                None
-            }
             Message::MigrationShardStatsRequest(req) => Some(self.handle_stats_request(req).await),
-            Message::MigrationShardStatsResponse(resp) => {
-                self.handle_stats_response(resp);
-                None
-            }
             _ => None,
         }
     }
@@ -336,13 +283,6 @@ impl RpcDataTransporter {
         }
     }
 
-    /// Handle incoming fetch response (we requested the data).
-    fn handle_fetch_response(&self, resp: MigrationFetchResponse) {
-        if let Some(pending) = self.pending_fetch.write().remove(&resp.request_id) {
-            let _ = pending.sender.send(Ok(resp));
-        }
-    }
-
     /// Handle incoming apply request (we are the target node).
     async fn handle_apply_request(&self, req: MigrationApplyRequest) -> Message {
         let Some(accessor) = &self.shard_accessor else {
@@ -373,13 +313,6 @@ impl RpcDataTransporter {
         }
     }
 
-    /// Handle incoming apply response.
-    fn handle_apply_response(&self, resp: MigrationApplyResponse) {
-        if let Some(pending) = self.pending_apply.write().remove(&resp.request_id) {
-            let _ = pending.sender.send(Ok(resp));
-        }
-    }
-
     /// Handle incoming stats request.
     async fn handle_stats_request(&self, req: MigrationShardStatsRequest) -> Message {
         let Some(accessor) = &self.shard_accessor else {
@@ -398,13 +331,6 @@ impl RpcDataTransporter {
             size_bytes,
         ))
     }
-
-    /// Handle incoming stats response.
-    fn handle_stats_response(&self, resp: MigrationShardStatsResponse) {
-        if let Some(pending) = self.pending_stats.write().remove(&resp.request_id) {
-            let _ = pending.sender.send(Ok(resp));
-        }
-    }
 }
 
 #[async_trait::async_trait]
@@ -416,69 +342,40 @@ impl DataTransporter for RpcDataTransporter {
         last_key: Option<&[u8]>,
         batch_size: usize,
     ) -> Result<TransferBatch> {
-        let request_id = self.next_request_id();
-        let (tx, rx) = oneshot::channel();
-
-        // Register pending request with timestamp for GC
-        self.pending_fetch
-            .write()
-            .insert(request_id, PendingRequest::new(tx));
-
-        // Create and send request
-        let req = MigrationFetchRequest::new(
-            request_id,
+        let request = MigrationFetchRequest::new(
+            self.next_request_id(),
             shard_id,
             last_key.map(|k| k.to_vec()),
             batch_size,
         );
-
-        if let Err(e) = self
-            .transport
-            .send_message(source_node, Message::MigrationFetchRequest(req))
-            .await
+        let resp = match self
+            .request(source_node, Message::MigrationFetchRequest(request))
+            .await?
         {
-            self.pending_fetch.write().remove(&request_id);
-            return Err(e);
-        }
-
-        // Wait for response with timeout
-        match tokio::time::timeout(RPC_TIMEOUT, rx).await {
-            Ok(Ok(Ok(resp))) => {
-                if !resp.success {
-                    return Err(Error::RemoteError(
-                        resp.error.unwrap_or_else(|| "Unknown error".to_string()),
-                    ));
-                }
-
-                let entries: Vec<TransferEntry> = resp
-                    .entries
-                    .into_iter()
-                    .map(|e| match e.expires_at_nanos {
-                        Some(expires) => TransferEntry::with_expiration(e.key, e.value, expires),
-                        None => TransferEntry::new(e.key, e.value),
-                    })
-                    .collect();
-
-                Ok(TransferBatch::new(
-                    Uuid::new_v4(),
-                    resp.sequence,
-                    entries,
-                    resp.is_final,
+            Message::MigrationFetchResponse(resp) if resp.success => resp,
+            Message::MigrationFetchResponse(resp) => {
+                return Err(Error::RemoteError(
+                    resp.error.unwrap_or_else(|| "Unknown error".to_string()),
                 ))
             }
-            Ok(Ok(Err(e))) => {
-                self.pending_fetch.write().remove(&request_id);
-                Err(e)
-            }
-            Ok(Err(_)) => {
-                self.pending_fetch.write().remove(&request_id);
-                Err(Error::Internal("Response channel closed".to_string()))
-            }
-            Err(_) => {
-                self.pending_fetch.write().remove(&request_id);
-                Err(Error::Timeout)
-            }
-        }
+            _ => return Err(unexpected_response()),
+        };
+
+        let entries: Vec<TransferEntry> = resp
+            .entries
+            .into_iter()
+            .map(|e| match e.expires_at_nanos {
+                Some(expires) => TransferEntry::with_expiration(e.key, e.value, expires),
+                None => TransferEntry::new(e.key, e.value),
+            })
+            .collect();
+
+        Ok(TransferBatch::new(
+            Uuid::new_v4(),
+            resp.sequence,
+            entries,
+            resp.is_final,
+        ))
     }
 
     async fn apply_batch(&self, shard_id: ShardId, batch: TransferBatch) -> Result<()> {
@@ -491,6 +388,15 @@ impl DataTransporter for RpcDataTransporter {
         Ok(())
     }
 
+    async fn overwrite_batch(&self, shard_id: ShardId, batch: TransferBatch) -> Result<()> {
+        let Some(accessor) = &self.shard_accessor else {
+            return Err(Error::Internal("No shard accessor configured".to_string()));
+        };
+
+        accessor.overwrite_entries(shard_id, batch.entries).await?;
+        Ok(())
+    }
+
     async fn get_shard_entry_count(&self, node_id: NodeId, shard_id: ShardId) -> Result<u64> {
         // If local, use accessor directly
         if node_id == self.node_id {
@@ -499,46 +405,7 @@ impl DataTransporter for RpcDataTransporter {
             }
         }
 
-        let request_id = self.next_request_id();
-        let (tx, rx) = oneshot::channel();
-
-        self.pending_stats
-            .write()
-            .insert(request_id, PendingRequest::new(tx));
-
-        let req = MigrationShardStatsRequest::new(request_id, shard_id);
-
-        if let Err(e) = self
-            .transport
-            .send_message(node_id, Message::MigrationShardStatsRequest(req))
-            .await
-        {
-            self.pending_stats.write().remove(&request_id);
-            return Err(e);
-        }
-
-        match tokio::time::timeout(RPC_TIMEOUT, rx).await {
-            Ok(Ok(Ok(resp))) => {
-                if !resp.success {
-                    return Err(Error::RemoteError(
-                        resp.error.unwrap_or_else(|| "Unknown error".to_string()),
-                    ));
-                }
-                Ok(resp.entry_count)
-            }
-            Ok(Ok(Err(e))) => {
-                self.pending_stats.write().remove(&request_id);
-                Err(e)
-            }
-            Ok(Err(_)) => {
-                self.pending_stats.write().remove(&request_id);
-                Err(Error::Internal("Response channel closed".to_string()))
-            }
-            Err(_) => {
-                self.pending_stats.write().remove(&request_id);
-                Err(Error::Timeout)
-            }
-        }
+        Ok(self.request_stats(node_id, shard_id).await?.entry_count)
     }
 
     async fn get_shard_size(&self, node_id: NodeId, shard_id: ShardId) -> Result<u64> {
@@ -549,47 +416,12 @@ impl DataTransporter for RpcDataTransporter {
             }
         }
 
-        let request_id = self.next_request_id();
-        let (tx, rx) = oneshot::channel();
-
-        self.pending_stats
-            .write()
-            .insert(request_id, PendingRequest::new(tx));
-
-        let req = MigrationShardStatsRequest::new(request_id, shard_id);
-
-        if let Err(e) = self
-            .transport
-            .send_message(node_id, Message::MigrationShardStatsRequest(req))
-            .await
-        {
-            self.pending_stats.write().remove(&request_id);
-            return Err(e);
-        }
-
-        match tokio::time::timeout(RPC_TIMEOUT, rx).await {
-            Ok(Ok(Ok(resp))) => {
-                if !resp.success {
-                    return Err(Error::RemoteError(
-                        resp.error.unwrap_or_else(|| "Unknown error".to_string()),
-                    ));
-                }
-                Ok(resp.size_bytes)
-            }
-            Ok(Ok(Err(e))) => {
-                self.pending_stats.write().remove(&request_id);
-                Err(e)
-            }
-            Ok(Err(_)) => {
-                self.pending_stats.write().remove(&request_id);
-                Err(Error::Internal("Response channel closed".to_string()))
-            }
-            Err(_) => {
-                self.pending_stats.write().remove(&request_id);
-                Err(Error::Timeout)
-            }
-        }
+        Ok(self.request_stats(node_id, shard_id).await?.size_bytes)
     }
+}
+
+fn unexpected_response() -> Error {
+    Error::Internal("Unexpected response to a migration request".to_string())
 }
 
 /// Callback type for proposing commands via Raft.
@@ -688,7 +520,7 @@ impl RpcMigrationRaftProposer {
             transport: None,
             leader_hint: RwLock::new(None),
             pending_forwards: RwLock::new(HashMap::new()),
-            next_request_id: AtomicU64::new(1),
+            next_request_id: AtomicU64::new(first_request_id()),
             stale_hint_count: AtomicU64::new(0),
         }
     }

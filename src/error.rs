@@ -60,6 +60,10 @@ pub enum Error {
         target_node: Option<u64>,
     },
 
+    /// The shard has given the key's slot to another shard.
+    #[error("slot moved to another shard at topology epoch {epoch}")]
+    SlotMoved { epoch: u64 },
+
     /// Shard leader is not yet known (gossip hasn't propagated leader info).
     #[error("shard leader unknown: shard {0}, waiting for gossip")]
     ShardLeaderUnknown(u32),
@@ -289,6 +293,7 @@ impl Error {
             // Shard routing errors - retryable with forwarding or gossip wait
             Error::ShardNotLocal { .. } => true, // Forward to correct node
             Error::ShardLeaderUnknown(_) => true, // Wait for gossip
+            Error::SlotMoved { .. } => true,     // Go to the new owner
 
             // Permanent errors - won't change without intervention
             Error::Config(_) => false,

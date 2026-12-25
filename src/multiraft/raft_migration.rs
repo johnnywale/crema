@@ -30,6 +30,7 @@ use crate::error::{Error, Result};
 use crate::multiraft::migration_cleanup::MigrationCleanupManager;
 use crate::multiraft::shard::ShardId;
 use crate::types::NodeId;
+use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -720,27 +721,30 @@ impl RaftMigrationCoordinator {
 
     /// Plan a new migration.
     #[tracing::instrument(skip(self), fields(node_id = %self.node_id))]
-    pub fn plan_migration(&self, mut change: RaftMembershipChange) -> Result<RaftShardMigration> {
-        if self.is_paused() {
-            return Err(Error::MigrationPaused);
-        }
-
+    pub fn plan_migration(&self, change: RaftMembershipChange) -> Result<RaftShardMigration> {
         // Check concurrent limit
-        if self.active_migrations.len() >= self.config.max_concurrent {
+        if !self.is_paused() && self.active_migrations.len() >= self.config.max_concurrent {
             return Err(Error::TooManyMigrations);
         }
+        self.queue_migration(change)
+    }
 
-        // Check if shard is already migrating
-        if self.active_migrations.contains_key(&change.shard_id) {
-            return Err(Error::ShardAlreadyMigrating(change.shard_id));
+    /// Plan a new migration regardless of how many there are.
+    ///
+    /// The caller has to limit how many it executes at the same time.
+    pub fn queue_migration(&self, mut change: RaftMembershipChange) -> Result<RaftShardMigration> {
+        if self.is_paused() {
+            return Err(Error::MigrationPaused);
         }
 
         // Set coordinator term for fencing
         change.coordinator_term = self.coordinator_term();
 
         let migration = RaftShardMigration::new(change);
-        self.active_migrations
-            .insert(migration.change.shard_id, migration.clone());
+        match self.active_migrations.entry(migration.change.shard_id) {
+            Entry::Occupied(entry) => return Err(Error::ShardAlreadyMigrating(*entry.key())),
+            Entry::Vacant(entry) => entry.insert(migration.clone()),
+        };
 
         self.migrations_started.fetch_add(1, Ordering::Relaxed);
 
@@ -767,6 +771,10 @@ impl RaftMigrationCoordinator {
     }
 
     /// Execute a migration through all phases.
+    ///
+    /// Transient errors are retried. After any other error the migration has failed:
+    /// if it stayed active, it would block the shard and use up one of the
+    /// concurrent migrations.
     #[tracing::instrument(skip(self), fields(node_id = %self.node_id, shard_id = %shard_id))]
     pub async fn execute_migration(&self, shard_id: ShardId) -> Result<()> {
         let controller = self
@@ -775,6 +783,31 @@ impl RaftMigrationCoordinator {
             .clone()
             .ok_or_else(|| Error::Internal("No Raft controller set".to_string()))?;
 
+        let mut retries = 0;
+        loop {
+            let error = match self.run_phases(&controller, shard_id).await {
+                Ok(()) => return Ok(()),
+                Err(e) => e,
+            };
+            if matches!(error, Error::Cancelled) || !self.is_migrating(shard_id) {
+                return Err(error);
+            }
+            if !error.is_retryable() || retries >= self.config.max_retries {
+                self.fail_migration(shard_id, error.to_string())?;
+                return Err(error);
+            }
+            retries += 1;
+            tracing::warn!(shard_id, retries, error = %error, "Retrying migration");
+            tokio::time::sleep(self.config.retry_delay).await;
+        }
+    }
+
+    /// Run the phases of a migration, starting at its current one.
+    async fn run_phases(
+        &self,
+        controller: &Arc<dyn ShardRaftController>,
+        shard_id: ShardId,
+    ) -> Result<()> {
         loop {
             // Check for cancellation
             if self.cancellation.is_cancelled() {
@@ -805,23 +838,23 @@ impl RaftMigrationCoordinator {
 
             match migration.phase {
                 RaftMigrationPhase::Planned => {
-                    self.execute_add_learner(&controller, shard_id).await?;
+                    self.execute_add_learner(controller, shard_id).await?;
                 }
                 RaftMigrationPhase::AddingLearner => {
                     // Wait for add_learner to complete, then move to waiting for snapshot
                     self.transition_phase(shard_id, RaftMigrationPhase::WaitingForSnapshot)?;
                 }
                 RaftMigrationPhase::WaitingForSnapshot => {
-                    self.wait_for_snapshot(&controller, shard_id).await?;
+                    self.wait_for_snapshot(controller, shard_id).await?;
                 }
                 RaftMigrationPhase::CatchingUp => {
-                    self.wait_for_catchup(&controller, shard_id).await?;
+                    self.wait_for_catchup(controller, shard_id).await?;
                 }
                 RaftMigrationPhase::PromotingToVoter => {
-                    self.execute_promote_to_voter(&controller, shard_id).await?;
+                    self.execute_promote_to_voter(controller, shard_id).await?;
                 }
                 RaftMigrationPhase::RemovingOldNode => {
-                    self.execute_remove_old_node(&controller, shard_id).await?;
+                    self.execute_remove_old_node(controller, shard_id).await?;
                 }
                 RaftMigrationPhase::Completed => {
                     self.complete_migration(shard_id)?;
@@ -852,14 +885,19 @@ impl RaftMigrationCoordinator {
             .get_migration(shard_id)
             .ok_or(Error::MigrationNotFound(shard_id))?;
 
-        self.transition_phase(shard_id, RaftMigrationPhase::AddingLearner)?;
-
-        // Get node address from resolver, or fail if not available
-        let node_addr = self.resolve_node_address(migration.change.target_node)
-            .ok_or_else(|| Error::Internal(format!(
+        // Get node address from resolver, or fail if not available. Without a
+        // learner the later phases must not run.
+        let target_node = migration.change.target_node;
+        let Some(node_addr) = self.resolve_node_address(target_node) else {
+            let error = format!(
                 "Cannot resolve address for node {}: no address resolver configured or node not found",
-                migration.change.target_node
-            )))?;
+                target_node
+            );
+            self.fail_migration(shard_id, error.clone())?;
+            return Err(Error::Internal(error));
+        };
+
+        self.transition_phase(shard_id, RaftMigrationPhase::AddingLearner)?;
 
         match controller
             .add_learner(shard_id, migration.change.target_node, node_addr)
@@ -1088,26 +1126,40 @@ impl RaftMigrationCoordinator {
     /// 2. Schedules cleanup of partial resources (target data, learners, checkpoints)
     /// 3. Updates statistics
     fn fail_migration(&self, shard_id: ShardId, error: String) -> Result<()> {
-        if let Some(mut entry) = self.active_migrations.get_mut(&shard_id) {
-            // Get migration info before marking as failed
-            let migration_id = entry.id;
-            let target_node = entry.change.target_node;
+        // Take the migration out of the active set, or it would block the shard and
+        // use up one of the concurrent migrations forever
+        if let Some((_, mut migration)) = self.active_migrations.remove(&shard_id) {
+            let migration_id = migration.id;
+            let target_node = migration.change.target_node;
+            let is_promoted = migration.phase == RaftMigrationPhase::RemovingOldNode;
 
             // Mark as failed
-            entry.fail(error.clone());
+            migration.fail(error.clone());
             self.migrations_failed.fetch_add(1, Ordering::Relaxed);
+            {
+                let mut history = self.history.write();
+                history.push(migration);
+                if history.len() > self.max_history {
+                    history.remove(0);
+                }
+            }
 
             // Schedule cleanup in the background
             // This spawns a background task and returns quickly
-            self.cleanup_manager
-                .schedule_cleanup(migration_id, shard_id, target_node);
+            // A target that has become a voter keeps its replica: only the old node
+            // is left to remove.
+            if !is_promoted {
+                self.cleanup_manager
+                    .schedule_cleanup(migration_id, shard_id, target_node);
+            }
 
             tracing::warn!(
                 migration_id = %migration_id,
                 shard_id,
                 target_node,
                 error,
-                "Migration failed, cleanup scheduled"
+                cleanup_scheduled = !is_promoted,
+                "Migration failed"
             );
 
             Ok(())
@@ -1578,5 +1630,99 @@ mod tests {
 
         let stats = coordinator.stats();
         assert_eq!(stats.completed_total, 1);
+    }
+
+    #[tokio::test]
+    async fn test_unresolved_address_releases_shard() {
+        let coordinator = RaftMigrationCoordinator::new(1, RaftMigrationConfig::default());
+        coordinator.set_raft_controller(Arc::new(NoOpShardRaftController));
+
+        // Nobody can resolve the address of node 5
+        let change = RaftMembershipChange::new(1, RaftChangeType::AddLearner, 5);
+        coordinator.plan_migration(change.clone()).unwrap();
+        assert!(coordinator.execute_migration(1).await.is_err());
+
+        assert!(!coordinator.is_migrating(1));
+        assert_eq!(coordinator.stats().active_count, 0);
+        assert_eq!(coordinator.history()[0].phase, RaftMigrationPhase::Failed);
+
+        // The shard can be migrated again
+        coordinator.set_node_address_resolver(mock_address_resolver());
+        coordinator.plan_migration(change).unwrap();
+        coordinator.execute_migration(1).await.unwrap();
+    }
+
+    /// Controller whose old node keeps the leadership.
+    #[derive(Debug, Default)]
+    struct StuckLeaderController {
+        inner: NoOpShardRaftController,
+        attempts: AtomicU64,
+    }
+
+    #[async_trait::async_trait]
+    impl ShardRaftController for StuckLeaderController {
+        async fn add_learner(&self, s: ShardId, n: NodeId, a: SocketAddr) -> Result<()> {
+            self.inner.add_learner(s, n, a).await
+        }
+        async fn promote_to_voter(&self, s: ShardId, n: NodeId) -> Result<()> {
+            self.inner.promote_to_voter(s, n).await
+        }
+        async fn remove_node(&self, s: ShardId, n: NodeId) -> Result<()> {
+            self.inner.remove_node(s, n).await
+        }
+        async fn transfer_leader(&self, _s: ShardId, _n: NodeId) -> Result<()> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            Err(Error::Timeout)
+        }
+        async fn get_leader(&self, s: ShardId) -> Result<Option<NodeId>> {
+            self.inner.get_leader(s).await
+        }
+        async fn get_learner_progress(&self, s: ShardId, n: NodeId) -> Result<(u64, u64, bool)> {
+            self.inner.get_learner_progress(s, n).await
+        }
+        async fn get_commit_index(&self, s: ShardId) -> Result<u64> {
+            self.inner.get_commit_index(s).await
+        }
+        async fn is_voter(&self, s: ShardId, n: NodeId) -> Result<bool> {
+            self.inner.is_voter(s, n).await
+        }
+        async fn is_learner(&self, s: ShardId, n: NodeId) -> Result<bool> {
+            self.inner.is_learner(s, n).await
+        }
+        async fn get_voters(&self, s: ShardId) -> Result<Vec<NodeId>> {
+            self.inner.get_voters(s).await
+        }
+        async fn get_learners(&self, s: ShardId) -> Result<Vec<NodeId>> {
+            self.inner.get_learners(s).await
+        }
+        fn list_shards_with_learners(&self) -> Result<Vec<(ShardId, Vec<NodeId>)>> {
+            self.inner.list_shards_with_learners()
+        }
+        fn remove_learner(&self, s: ShardId, n: NodeId) -> Result<()> {
+            self.inner.remove_learner(s, n)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_any_failed_phase_releases_shard() {
+        let config = RaftMigrationConfig {
+            max_retries: 2,
+            retry_delay: Duration::from_millis(1),
+            ..Default::default()
+        };
+        let coordinator = RaftMigrationCoordinator::new(1, config);
+        let controller = Arc::new(StuckLeaderController::default());
+        coordinator.set_raft_controller(controller.clone());
+        coordinator.set_node_address_resolver(mock_address_resolver());
+
+        // Node 1 is the leader and has to hand over the leadership first
+        coordinator
+            .plan_migration(RaftMembershipChange::transfer(1, 1, 5))
+            .unwrap();
+        assert!(coordinator.execute_migration(1).await.is_err());
+
+        assert_eq!(controller.attempts.load(Ordering::SeqCst), 3);
+        assert!(!coordinator.is_migrating(1));
+        assert_eq!(coordinator.stats().failed_total, 1);
     }
 }

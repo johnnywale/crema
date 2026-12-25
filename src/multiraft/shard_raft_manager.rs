@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio::time::MissedTickBehavior;
 
 use super::shard::ShardId;
 use super::shard_raft_node::{ShardRaftNode, ShardRaftNodeBuilder};
@@ -214,6 +215,13 @@ impl ShardRaftManager {
             }
         };
 
+        // New proposals and messages of any shard wake the unified loop
+        if self.unified_tick_loop {
+            shard_node
+                .raft_node()
+                .set_ready_notify(self.transport.ready_notify().clone());
+        }
+
         // Register the shard and remove from pending
         {
             self.shard_nodes
@@ -322,100 +330,104 @@ impl ShardRaftManager {
         let shard_nodes = self.shard_nodes.clone();
         let tick_interval = Duration::from_millis(self.config.tick_interval_ms);
         let node_id = self.node_id;
+        let ready_notify = self.transport.ready_notify().clone();
 
         let handle = tokio::spawn(async move {
             let mut interval = tokio::time::interval(tick_interval);
+            // Do not make up for ticks missed during a long step. The shards would start
+            // elections at once although their leaders' heartbeats have arrived.
+            interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
             let panic_count = AtomicU64::new(0);
 
             tracing::info!(node_id, "Unified shard tick loop started");
 
             loop {
-                tokio::select! {
-                    _ = interval.tick() => {
-                        // Get all shard nodes
-                        let nodes: Vec<Arc<ShardRaftNode>> = shard_nodes
-                            .read()
-                            .values()
-                            .cloned()
-                            .collect();
-
-                        // Phase 1: Drain messages and tick (synchronous, fast)
-                        // These operations must be sequential per shard but are CPU-bound
-                        // Wrap in catch_unwind to prevent one shard's panic from killing the loop
-                        for shard_node in &nodes {
-                            let shard_id = shard_node.shard_id();
-
-                            // Drain messages with panic protection
-                            if let Err(e) = AssertUnwindSafe(shard_node.drain_messages())
-                                .catch_unwind()
-                                .await
-                            {
-                                let count = panic_count.fetch_add(1, Ordering::Relaxed);
-                                tracing::error!(
-                                    node_id,
-                                    shard_id,
-                                    panic_count = count + 1,
-                                    "Shard drain_messages panicked: {:?}",
-                                    e
-                                );
-                                continue; // Skip this shard for this tick
-                            }
-
-                            // Tick with panic protection
-                            if std::panic::catch_unwind(AssertUnwindSafe(|| {
-                                shard_node.tick();
-                            }))
-                            .is_err()
-                            {
-                                let count = panic_count.fetch_add(1, Ordering::Relaxed);
-                                tracing::error!(
-                                    node_id,
-                                    shard_id,
-                                    panic_count = count + 1,
-                                    "Shard tick panicked"
-                                );
-                                continue;
-                            }
-                        }
-
-                        // Phase 2: Process ready state concurrently using FuturesUnordered
-                        // This is the I/O-heavy phase that can stall - run in parallel
-                        // so a slow shard doesn't block healthy shards
-                        let panic_count_ref = &panic_count;
-                        let mut ready_futures: FuturesUnordered<_> = nodes
-                            .iter()
-                            .map(|node| {
-                                let node = node.clone();
-                                async move {
-                                    let shard_id = node.shard_id();
-                                    // Wrap process_ready in panic protection
-                                    if let Err(_e) = AssertUnwindSafe(node.process_ready())
-                                        .catch_unwind()
-                                        .await
-                                    {
-                                        let count = panic_count_ref.fetch_add(1, Ordering::Relaxed);
-                                        tracing::error!(
-                                            node_id,
-                                            shard_id,
-                                            panic_count = count + 1,
-                                            "Shard process_ready panicked"
-                                        );
-                                    }
-                                }
-                            })
-                            .collect();
-
-                        // Drive all futures to completion concurrently
-                        while ready_futures.next().await.is_some() {}
-
-                        // Yield to allow other tasks to run
-                        tokio::task::yield_now().await;
-                    }
+                let is_tick = tokio::select! {
+                    _ = interval.tick() => true,
+                    _ = ready_notify.notified() => false,
                     _ = shutdown_rx.recv() => {
                         tracing::info!(node_id, "Unified shard tick loop shutdown signaled");
                         break;
                     }
+                };
+
+                // Get all shard nodes
+                let nodes: Vec<Arc<ShardRaftNode>> = shard_nodes.read().values().cloned().collect();
+
+                // Phase 1: Drain messages and, if it is time, tick (synchronous, fast)
+                // These operations must be sequential per shard but are CPU-bound
+                // Wrap in catch_unwind to prevent one shard's panic from killing the loop
+                for shard_node in &nodes {
+                    let shard_id = shard_node.shard_id();
+
+                    // Drain messages with panic protection
+                    if let Err(e) = AssertUnwindSafe(shard_node.drain_messages())
+                        .catch_unwind()
+                        .await
+                    {
+                        let count = panic_count.fetch_add(1, Ordering::Relaxed);
+                        tracing::error!(
+                            node_id,
+                            shard_id,
+                            panic_count = count + 1,
+                            "Shard drain_messages panicked: {:?}",
+                            e
+                        );
+                        continue; // Skip this shard for this tick
+                    }
+
+                    if !is_tick {
+                        continue;
+                    }
+
+                    // Tick with panic protection
+                    if std::panic::catch_unwind(AssertUnwindSafe(|| {
+                        shard_node.tick();
+                    }))
+                    .is_err()
+                    {
+                        let count = panic_count.fetch_add(1, Ordering::Relaxed);
+                        tracing::error!(
+                            node_id,
+                            shard_id,
+                            panic_count = count + 1,
+                            "Shard tick panicked"
+                        );
+                        continue;
+                    }
                 }
+
+                // Phase 2: Process ready state concurrently using FuturesUnordered
+                // This is the I/O-heavy phase that can stall - run in parallel
+                // so a slow shard doesn't block healthy shards
+                let panic_count_ref = &panic_count;
+                let mut ready_futures: FuturesUnordered<_> = nodes
+                    .iter()
+                    .map(|node| {
+                        let node = node.clone();
+                        async move {
+                            let shard_id = node.shard_id();
+                            // Wrap process_ready in panic protection
+                            if let Err(_e) =
+                                AssertUnwindSafe(node.process_ready()).catch_unwind().await
+                            {
+                                let count = panic_count_ref.fetch_add(1, Ordering::Relaxed);
+                                tracing::error!(
+                                    node_id,
+                                    shard_id,
+                                    panic_count = count + 1,
+                                    "Shard process_ready panicked"
+                                );
+                            }
+                        }
+                    })
+                    .collect();
+
+                // Drive all futures to completion concurrently
+                while ready_futures.next().await.is_some() {}
+
+                // Yield to allow other tasks to run
+                tokio::task::yield_now().await;
             }
 
             let total_panics = panic_count.load(Ordering::Relaxed);
@@ -498,7 +510,12 @@ impl ShardRaftManager {
         let nodes = self.shard_nodes.read();
         let total_shards = nodes.len();
         let leader_shards = nodes.values().filter(|n| n.is_leader()).count();
-        let running_shards = nodes.values().filter(|n| n.is_running()).count();
+        // The unified loop drives every shard while the manager runs
+        let running_shards = if self.unified_tick_loop {
+            usize::from(self.is_running()) * total_shards
+        } else {
+            nodes.values().filter(|n| n.is_running()).count()
+        };
 
         ShardRaftManagerStats {
             total_shards,

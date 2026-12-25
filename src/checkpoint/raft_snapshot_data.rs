@@ -18,6 +18,7 @@
 //! │ DATA_SIZE: u64 (uncompressed)                   │
 //! ├─────────────────────────────────────────────────┤
 //! │ ENTRIES (LZ4 compressed block)                  │
+//! │   Version 3 only: extra_len(4) + extra          │
 //! │   Entry: key_len(4) + key + val_len(4) + value  │
 //! ├─────────────────────────────────────────────────┤
 //! │ CRC32: u32                                      │
@@ -40,11 +41,19 @@ const MAGIC: [u8; 4] = [b'R', b'S', b'N', b'D'];
 /// Version 2 adds expires_at field for TTL support
 const VERSION: u32 = 2;
 
+/// Version 3 puts extra state machine data before the entries. It is only
+/// written when there is such data, so other snapshots stay readable by nodes
+/// that only know version 2.
+const VERSION_WITH_EXTRA: u32 = 3;
+
 /// Header size: magic(4) + version(4) + entry_count(8) + data_size(8) = 24 bytes
 const HEADER_SIZE: usize = 24;
 
-/// Maximum snapshot data size (256MB) - larger snapshots should use chunked transfer
-const MAX_SNAPSHOT_SIZE: usize = 256 * 1024 * 1024;
+/// Maximum snapshot data size (512MB, compressed). A cache or shard above this
+/// gets no snapshot and its log is not compacted, so spread larger data over
+/// more shards. Installing a snapshot pauses every shard on the node, and near
+/// 1GB that pause can outlast the election timeout.
+const MAX_SNAPSHOT_SIZE: usize = 512 * 1024 * 1024;
 
 /// Errors during snapshot data serialization/deserialization
 #[derive(Debug, Error)]
@@ -89,13 +98,29 @@ pub enum SnapshotDataError {
 pub fn serialize_snapshot_data<'a>(
     entries: impl Iterator<Item = (&'a [u8], &'a [u8], Option<u64>)>,
 ) -> Result<Vec<u8>, SnapshotDataError> {
+    serialize_snapshot_data_with_extra(entries, &[])
+}
+
+/// Serialize cache entries together with extra state machine data.
+///
+/// `extra` is opaque here and returned as is by [`deserialize_snapshot`].
+pub fn serialize_snapshot_data_with_extra<'a>(
+    entries: impl Iterator<Item = (&'a [u8], &'a [u8], Option<u64>)>,
+    extra: &[u8],
+) -> Result<Vec<u8>, SnapshotDataError> {
+    let version = if extra.is_empty() {
+        VERSION
+    } else {
+        VERSION_WITH_EXTRA
+    };
+
     // Pre-allocate result buffer with header space
     // We'll write header placeholder first, then compress directly into buffer
     let mut result = Vec::with_capacity(64 * 1024); // Start with 64KB
 
     // Write header placeholder (will be updated at the end)
     result.write_all(&MAGIC)?;
-    result.write_all(&VERSION.to_le_bytes())?;
+    result.write_all(&version.to_le_bytes())?;
     result.write_all(&0u64.to_le_bytes())?; // entry_count placeholder
     result.write_all(&0u64.to_le_bytes())?; // data_size placeholder
 
@@ -107,6 +132,12 @@ pub fn serialize_snapshot_data<'a>(
 
     {
         let mut encoder = FrameEncoder::new(&mut result);
+
+        if !extra.is_empty() {
+            encoder.write_all(&(extra.len() as u32).to_le_bytes())?;
+            encoder.write_all(extra)?;
+            data_size = data_size.saturating_add(4 + extra.len() as u64);
+        }
 
         for (key, value, expires_at_ms) in entries {
             // Write key: length + data
@@ -192,6 +223,14 @@ impl SnapshotEntry {
 /// # Returns
 /// Vector of SnapshotEntry containing key, value, and optional expiration
 pub fn deserialize_snapshot_data(data: &[u8]) -> Result<Vec<SnapshotEntry>, SnapshotDataError> {
+    deserialize_snapshot(data).map(|(entries, _extra)| entries)
+}
+
+/// Deserialize Raft snapshot data to cache entries and the extra data, which is
+/// empty if the snapshot has none.
+pub fn deserialize_snapshot(
+    data: &[u8],
+) -> Result<(Vec<SnapshotEntry>, Vec<u8>), SnapshotDataError> {
     if data.len() < HEADER_SIZE + 4 {
         return Err(SnapshotDataError::TruncatedData {
             expected: HEADER_SIZE + 4,
@@ -233,8 +272,8 @@ pub fn deserialize_snapshot_data(data: &[u8]) -> Result<Vec<SnapshotEntry>, Snap
             actual: data.len(),
         },
     )?);
-    // Support both version 1 (no expiration) and version 2 (with expiration)
-    if version != 1 && version != VERSION {
+    // Version 1 has no expiration times, version 3 has extra data
+    if !(1..=VERSION_WITH_EXTRA).contains(&version) {
         return Err(SnapshotDataError::UnsupportedVersion(version));
     }
 
@@ -259,6 +298,17 @@ pub fn deserialize_snapshot_data(data: &[u8]) -> Result<Vec<SnapshotEntry>, Snap
     let mut entries = Vec::with_capacity(entry_count as usize);
     let mut len_buf = [0u8; 4];
     let mut expires_buf = [0u8; 8];
+
+    let mut extra = Vec::new();
+    if version >= VERSION_WITH_EXTRA {
+        decoder
+            .read_exact(&mut len_buf)
+            .map_err(|e| SnapshotDataError::DecompressionFailed(e.to_string()))?;
+        extra = vec![0u8; u32::from_le_bytes(len_buf) as usize];
+        decoder
+            .read_exact(&mut extra)
+            .map_err(|e| SnapshotDataError::DecompressionFailed(e.to_string()))?;
+    }
 
     loop {
         // Try to read key length
@@ -307,7 +357,7 @@ pub fn deserialize_snapshot_data(data: &[u8]) -> Result<Vec<SnapshotEntry>, Snap
         });
     }
 
-    Ok(entries)
+    Ok((entries, extra))
 }
 
 /// Check if data is a valid Raft snapshot (quick validation without full parse)
@@ -321,12 +371,12 @@ pub fn is_valid_snapshot_data(data: &[u8]) -> bool {
         return false;
     }
 
-    // Check version (support both 1 and 2)
+    // Check version
     let version = match data.get(4..8).and_then(|s| s.try_into().ok()) {
         Some(bytes) => u32::from_le_bytes(bytes),
         None => return false,
     };
-    if version != 1 && version != VERSION {
+    if !(1..=VERSION_WITH_EXTRA).contains(&version) {
         return false;
     }
 

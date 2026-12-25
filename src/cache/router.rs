@@ -143,24 +143,20 @@ impl CacheRouter {
                 Ok(())
             }
             CacheRouter::Multi { coordinator } => {
-                // Clear each shard through Raft consensus (or directly in Phase 1)
-                let mut errors = Vec::new();
+                // Clear each shard through its leader (or directly in Phase 1).
+                // Try every shard even if one fails, then report the first error.
+                let mut result = Ok(());
                 for shard in coordinator.router().all_shards() {
-                    if let Err(e) = shard.propose_clear().await {
+                    if let Err(e) = coordinator.clear_shard(shard.id()).await {
                         tracing::warn!(
                             shard_id = shard.id(),
                             error = %e,
                             "Failed to clear shard"
                         );
-                        errors.push(e);
+                        result = result.and(Err(e));
                     }
                 }
-                if errors.is_empty() {
-                    Ok(())
-                } else {
-                    // Return first error if any failed
-                    Err(errors.into_iter().next().unwrap())
-                }
+                result
             }
         }
     }
@@ -212,15 +208,7 @@ impl CacheRouter {
     pub fn contains(&self, key: &[u8]) -> bool {
         match self {
             CacheRouter::Single { storage, .. } => storage.contains(key),
-            CacheRouter::Multi { coordinator } => {
-                // Route to appropriate shard
-                let shard_id = coordinator.shard_for_key(key);
-                if let Some(shard) = coordinator.get_shard(shard_id) {
-                    shard.storage().contains(key)
-                } else {
-                    false
-                }
-            }
+            CacheRouter::Multi { coordinator } => coordinator.contains(key),
         }
     }
 

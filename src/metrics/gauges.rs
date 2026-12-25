@@ -251,11 +251,11 @@ mod tests {
 
         assert_eq!(gauge.get(), 0.0);
 
-        gauge.set(3.14);
-        assert!((gauge.get() - 3.14).abs() < 0.001);
+        gauge.set(2.5);
+        assert!((gauge.get() - 2.5).abs() < 0.001);
 
         gauge.add(1.0);
-        assert!((gauge.get() - 4.14).abs() < 0.001);
+        assert!((gauge.get() - 3.5).abs() < 0.001);
     }
 
     #[test]

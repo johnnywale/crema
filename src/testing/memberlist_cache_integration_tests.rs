@@ -12,10 +12,10 @@
 
 use crate::cache::DistributedCache;
 use crate::config::{CacheConfig, MemberlistConfig, RaftConfig};
+use crate::testing::allocate_port;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::Duration;
-use tokio::net::TcpListener;
 use tokio::time::sleep;
 
 /// Port configuration for a node
@@ -32,15 +32,8 @@ struct NodePorts {
 async fn allocate_node_ports(node_ids: &[u64]) -> HashMap<u64, NodePorts> {
     let mut result = HashMap::new();
     for &node_id in node_ids {
-        // Allocate Raft port
-        let raft_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let raft_port = raft_listener.local_addr().unwrap().port();
-        drop(raft_listener);
-
-        // Allocate memberlist port
-        let ml_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let memberlist_port = ml_listener.local_addr().unwrap().port();
-        drop(ml_listener);
+        let raft_port = allocate_port();
+        let memberlist_port = allocate_port();
 
         result.insert(
             node_id,

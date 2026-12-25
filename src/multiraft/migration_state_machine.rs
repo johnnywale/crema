@@ -119,9 +119,10 @@ impl MigrationStateMachine {
             MigrationRaftCommand::Claim {
                 migration_id,
                 leader_id,
+                is_next_migration,
                 proposed_at,
             } => {
-                self.apply_claim(migration_id, leader_id, proposed_at);
+                self.apply_claim(migration_id, leader_id, is_next_migration, proposed_at);
             }
             MigrationRaftCommand::Prepared {
                 migration_id,
@@ -160,19 +161,39 @@ impl MigrationStateMachine {
     /// Apply a Claim command.
     ///
     /// Transitions the migration to CLAIMED state with the specified owner.
-    /// Only accepts the claim if the epoch is >= the current epoch.
+    /// Only accepts the claim if the epoch is >= the current epoch. A completed
+    /// migration stays so unless the claim is for the next one: its driver may delete
+    /// the source only now, and another one would take back the copies then.
     ///
     /// # Determinism
     ///
     /// Uses `proposed_at` timestamp from the Raft command rather than system time
     /// to ensure deterministic state machine replay across all replicas.
-    fn apply_claim(&self, migration_id: MigrationId, leader_id: NodeId, proposed_at: u64) {
+    fn apply_claim(
+        &self,
+        migration_id: MigrationId,
+        leader_id: NodeId,
+        is_next_migration: bool,
+        proposed_at: u64,
+    ) {
         let slot_id = migration_id.slot_id;
         let mut migrations = self.migrations.write();
 
         if let Some(record) = migrations.get_mut(&slot_id) {
+            if record.phase.is_completed() && !is_next_migration {
+                tracing::debug!(
+                    slot_id,
+                    leader_id,
+                    "Rejecting claim for a migration that is complete"
+                );
+                return;
+            }
             // Validate epoch - only accept if same or higher
             if migration_id.epoch >= record.id.epoch {
+                // The slot comes again. What was copied last time does not count.
+                if record.phase.is_completed() {
+                    record.is_validated = false;
+                }
                 record.id.epoch = migration_id.epoch;
                 record.phase = MigrationPhase::Claimed {
                     owner_node: leader_id,
@@ -215,6 +236,7 @@ impl MigrationStateMachine {
                 last_progress_at: proposed_at,
                 keys_migrated: 0,
                 completed_by_node: None,
+                is_validated: false,
             };
             // We'll need the shard info, but for now just mark as claimed
             migrations.insert(slot_id, record);
@@ -258,12 +280,16 @@ impl MigrationStateMachine {
                 );
                 return;
             }
+            if record.phase.is_completed() {
+                return; // Proposed again before its outcome was known
+            }
 
             record.phase = MigrationPhase::Prepared {
                 prepared_at: proposed_at,
                 target_commit_index,
                 validation_checksum,
             };
+            record.is_validated = true;
             record.updated_at = proposed_at;
             record.last_progress_at = proposed_at;
 
@@ -506,6 +532,7 @@ mod tests {
         let command = MigrationRaftCommand::Claim {
             migration_id: migration_id.clone(),
             leader_id: 5,
+            is_next_migration: false,
             proposed_at: test_timestamp(),
         };
 
@@ -527,6 +554,7 @@ mod tests {
         let command = MigrationRaftCommand::Claim {
             migration_id: migration_id.clone(),
             leader_id: 5,
+            is_next_migration: false,
             proposed_at: test_timestamp(),
         };
 
@@ -547,6 +575,7 @@ mod tests {
         let command1 = MigrationRaftCommand::Claim {
             migration_id: MigrationId::new(42, 2),
             leader_id: 5,
+            is_next_migration: false,
             proposed_at: test_timestamp(),
         };
         sm.apply(1, 1, command1);
@@ -555,6 +584,7 @@ mod tests {
         let command2 = MigrationRaftCommand::Claim {
             migration_id: MigrationId::new(42, 1),
             leader_id: 6,
+            is_next_migration: false,
             proposed_at: test_timestamp() + 1000,
         };
         sm.apply(2, 1, command2);
@@ -577,6 +607,7 @@ mod tests {
             MigrationRaftCommand::Claim {
                 migration_id: MigrationId::new(42, 1),
                 leader_id: 5,
+                is_next_migration: false,
                 proposed_at: test_timestamp(),
             },
         );
@@ -616,6 +647,7 @@ mod tests {
             MigrationRaftCommand::Claim {
                 migration_id: MigrationId::new(42, 1),
                 leader_id: 5,
+                is_next_migration: false,
                 proposed_at: test_timestamp(),
             },
         );
@@ -645,6 +677,79 @@ mod tests {
         assert!(record.phase.is_completed());
     }
 
+    /// A PREPARED that is proposed twice can get into the log after the COMPLETED.
+    #[test]
+    fn test_late_prepared_does_not_undo_a_completion() {
+        let sm = create_state_machine();
+        let migration_id = MigrationId::new(42, 1);
+        let proposed_at = test_timestamp();
+        let prepared = MigrationRaftCommand::Prepared {
+            migration_id: migration_id.clone(),
+            target_commit_index: 100,
+            validation_checksum: 1,
+            proposed_at,
+        };
+        let commands = [
+            MigrationRaftCommand::Claim {
+                migration_id: migration_id.clone(),
+                leader_id: 5,
+                is_next_migration: false,
+                proposed_at,
+            },
+            prepared.clone(),
+            MigrationRaftCommand::Completed {
+                migration_id,
+                proposed_at,
+            },
+            prepared,
+        ];
+        for (command, index) in commands.into_iter().zip(1..) {
+            sm.apply(index, 1, command);
+        }
+        assert!(sm.get_migration(42).unwrap().phase.is_completed());
+    }
+
+    /// The next driver of a migration has to know that the source may be deleted. The
+    /// next migration of the slot has nothing to do with that, but a claim that only
+    /// comes too late is not one.
+    #[test]
+    fn test_claim_keeps_the_validation_of_the_same_migration() {
+        let sm = create_state_machine();
+        let proposed_at = test_timestamp();
+        let claim = |epoch, is_next_migration| MigrationRaftCommand::Claim {
+            migration_id: MigrationId::new(42, epoch),
+            leader_id: epoch,
+            is_next_migration,
+            proposed_at,
+        };
+        let commands = [
+            (claim(1, false), false),
+            (
+                MigrationRaftCommand::Prepared {
+                    migration_id: MigrationId::new(42, 1),
+                    target_commit_index: 100,
+                    validation_checksum: 1,
+                    proposed_at,
+                },
+                true,
+            ),
+            (claim(2, false), true),
+            (
+                MigrationRaftCommand::Completed {
+                    migration_id: MigrationId::new(42, 2),
+                    proposed_at,
+                },
+                true,
+            ),
+            (claim(3, false), true),
+            (claim(3, true), false),
+        ];
+        for ((command, is_validated), index) in commands.into_iter().zip(1..) {
+            sm.apply(index, 1, command);
+            assert_eq!(sm.get_migration(42).unwrap().is_validated, is_validated);
+        }
+    }
+
     #[test]
     fn test_idempotency() {
         let sm = create_state_machine();
@@ -653,6 +758,7 @@ mod tests {
         let command = MigrationRaftCommand::Claim {
             migration_id: MigrationId::new(42, 1),
             leader_id: 5,
+            is_next_migration: false,
             proposed_at: test_timestamp(),
         };
 
@@ -688,6 +794,7 @@ mod tests {
             MigrationRaftCommand::Claim {
                 migration_id: MigrationId::new(1, 1),
                 leader_id: 5,
+                is_next_migration: false,
                 proposed_at: test_timestamp(),
             },
         );
@@ -697,6 +804,7 @@ mod tests {
             MigrationRaftCommand::Claim {
                 migration_id: MigrationId::new(2, 1),
                 leader_id: 5,
+                is_next_migration: false,
                 proposed_at: test_timestamp() + 1000,
             },
         );
@@ -736,6 +844,7 @@ mod tests {
             MigrationRaftCommand::Claim {
                 migration_id: MigrationId::new(1, 1),
                 leader_id: 5,
+                is_next_migration: false,
                 proposed_at: test_timestamp(),
             },
         );

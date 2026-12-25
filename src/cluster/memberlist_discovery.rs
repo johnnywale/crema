@@ -15,7 +15,7 @@ use super::discovery::{
 use super::memberlist_cluster::{
     MemberlistCluster, MemberlistClusterConfig, MemberlistEvent, RaftNodeMetadata,
 };
-use crate::config::MemberlistConfig;
+use crate::config::{MemberlistConfig, PeerManagementConfig};
 use crate::types::NodeId;
 
 /// Memberlist-based cluster discovery using SWIM gossip protocol.
@@ -33,6 +33,8 @@ pub struct MemberlistDiscovery {
     node_id: NodeId,
     /// Whether the cluster has been started.
     initialized: bool,
+    /// How discovery events should change the Raft peers.
+    peer_management: PeerManagementConfig,
 }
 
 impl MemberlistDiscovery {
@@ -48,24 +50,7 @@ impl MemberlistDiscovery {
         // Build memberlist config
         let mut ml_config = MemberlistClusterConfig::new(node_id, bind_addr, raft_addr);
 
-        // Add seed addresses from config
-        if !config.seed_addrs.is_empty() {
-            ml_config = ml_config.with_seed_nodes(config.seed_addrs.clone());
-        } else {
-            // Fall back to seed_nodes addresses if no memberlist-specific seeds
-            let seed_addrs: Vec<_> = seed_nodes
-                .iter()
-                .filter_map(|(_, addr)| {
-                    // Convert raft addr to memberlist addr (port + 1000)
-                    addr.port()
-                        .checked_add(1000)
-                        .map(|ml_port| SocketAddr::new(addr.ip(), ml_port))
-                })
-                .collect();
-            if !seed_addrs.is_empty() {
-                ml_config = ml_config.with_seed_nodes(seed_addrs);
-            }
-        }
+        ml_config = ml_config.with_seed_nodes(Self::gossip_seeds(raft_addr, config, seed_nodes));
 
         if let Some(advertise) = config.advertise_addr {
             ml_config = ml_config.with_advertise_addr(advertise);
@@ -89,7 +74,35 @@ impl MemberlistDiscovery {
             event_rx,
             node_id,
             initialized: false,
+            peer_management: config.peer_management.clone(),
         }
+    }
+
+    /// The gossip addresses to join.
+    ///
+    /// Without configured seeds the Raft peers are used, if this node's gossip port
+    /// follows from its Raft port in the default way. With another gossip port the
+    /// ports of the peers are unknown. Guessing them could reach a node of an
+    /// unrelated cluster and join the two clusters.
+    fn gossip_seeds(
+        raft_addr: SocketAddr,
+        config: &MemberlistConfig,
+        seed_nodes: &[(NodeId, SocketAddr)],
+    ) -> Vec<SocketAddr> {
+        if !config.seed_addrs.is_empty() {
+            return config.seed_addrs.clone();
+        }
+
+        let default_gossip_port = |addr: SocketAddr| addr.port().checked_add(1000);
+        if Some(config.get_bind_addr(raft_addr).port()) != default_gossip_port(raft_addr) {
+            return Vec::new();
+        }
+        seed_nodes
+            .iter()
+            .filter_map(|(_, addr)| {
+                default_gossip_port(*addr).map(|port| SocketAddr::new(addr.ip(), port))
+            })
+            .collect()
     }
 
     /// Convert a MemberlistEvent to a ClusterEvent.
@@ -296,6 +309,10 @@ impl ClusterDiscovery for MemberlistDiscovery {
     fn is_active(&self) -> bool {
         true // Memberlist is an active discovery mechanism
     }
+
+    fn peer_management(&self) -> PeerManagementConfig {
+        self.peer_management.clone()
+    }
 }
 
 impl std::fmt::Debug for MemberlistDiscovery {
@@ -343,5 +360,25 @@ mod tests {
             }
             _ => panic!("Expected NodeJoin event"),
         }
+    }
+
+    #[test]
+    fn test_gossip_seeds_are_only_guessed_with_the_default_port() {
+        let addr = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        let peers = [(2, addr(9001))];
+        let mut config = MemberlistConfig {
+            bind_addr: None,
+            seed_addrs: vec![],
+            ..Default::default()
+        };
+        let seeds = |config: &MemberlistConfig| {
+            MemberlistDiscovery::gossip_seeds(addr(9000), config, &peers)
+        };
+
+        assert_eq!(seeds(&config), vec![addr(10001)]);
+        config.bind_addr = Some(addr(7946));
+        assert!(seeds(&config).is_empty());
+        config.seed_addrs = vec![addr(7947)];
+        assert_eq!(seeds(&config), vec![addr(7947)]);
     }
 }

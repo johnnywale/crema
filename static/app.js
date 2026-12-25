@@ -76,6 +76,17 @@ document.addEventListener('alpine:init', () => {
         },
         expandedCategories: ['Cache Operations', 'Latency'],
 
+        // Diagnostics of all nodes, the local one first:
+        // { node_id, url, data, error }. `data` is the last known state.
+        nodes: [],
+        selectedNodeId: null,
+        // Issues by key, with the time they were first and last seen
+        issueHistory: {},
+        issuesLoaded: false,
+        showResolved: false,
+        logs: { enabled: false, total: 0, entries: [] },
+        lastOps: null,
+
         // Cache operations form
         opKey: '',
         opValue: '',
@@ -88,8 +99,272 @@ document.addEventListener('alpine:init', () => {
         init() {
             this.connect();
             this.fetchInitialData();
-            this.fetchComprehensiveMetrics();
-            this.fetchClusterComparison();
+            this.poll(() => this.fetchDiagnostics(), 2000);
+            this.poll(() => this.fetchLogs(), 2000);
+            this.poll(() => this.fetchClusterComparison(), 5000);
+            this.poll(() => this.fetchComprehensiveMetrics(), 5000);
+        },
+
+        // Run a task now, and again some time after it has finished
+        async poll(task, intervalMs) {
+            try {
+                await task();
+            } catch (err) {
+                console.error('Update failed:', err);
+            }
+            setTimeout(() => this.poll(task, intervalMs), intervalMs);
+        },
+
+        // Fetch the diagnostics of this node and of the nodes it knows
+        async fetchDiagnostics() {
+            const local = await this.fetchNode('', this.nodes[0]);
+            const peers = local.data ? local.data.peer_dashboards : [];
+            const others = await Promise.all(peers.map(peer => this.fetchNode(
+                peer.url,
+                this.nodes.find(n => n.url === peer.url) || { node_id: peer.node_id },
+            )));
+            this.nodes = [local, ...others];
+            if (this.selectedNodeId === null && local.data) {
+                this.selectedNodeId = local.node_id;
+            }
+            if (local.data && !local.error) {
+                const { node, migrations } = local.data;
+                this.slotRoutingEnabled = node.slot_routing_enabled;
+                this.slotEpoch = node.slot_epoch;
+                this.activeMigrations = migrations.active;
+                this.completedMigrations = migrations.completed;
+                this.failedMigrations = migrations.failed;
+                this.totalKeysMigrated = migrations.keys_migrated;
+                this.localLeaderShards = node.leader_shards;
+            }
+            this.updateIssues();
+        },
+
+        async fetchNode(url, previous) {
+            try {
+                const res = await fetch(`${url}/api/diagnostics`, {
+                    signal: AbortSignal.timeout(3000),
+                });
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const data = await res.json();
+                return { node_id: data.node_id, url, data, error: null };
+            } catch (err) {
+                return {
+                    node_id: previous ? previous.node_id : null,
+                    url,
+                    data: previous && previous.data ? previous.data : null,
+                    error: err.message,
+                };
+            }
+        },
+
+        async fetchLogs() {
+            try {
+                const res = await fetch('/api/logs');
+                this.logs = await res.json();
+            } catch (err) {
+                console.error('Failed to fetch logs:', err);
+            }
+        },
+
+        // Collect the issues of all nodes and remember when they came and went
+        updateIssues() {
+            const current = [];
+            for (const node of this.nodes) {
+                const name = node.node_id === null ? 'this node' : `Node ${node.node_id}`;
+                if (node.error) {
+                    current.push({
+                        node: name,
+                        severity: 'critical',
+                        category: 'node',
+                        subject: 'dashboard',
+                        title: 'Node does not respond',
+                        detail: `No answer from its dashboard: ${node.error}`,
+                    });
+                } else {
+                    current.push(...node.data.issues.map(issue => ({ ...issue, node: name })));
+                }
+            }
+            for (const diff of this.clusterComparison.differences) {
+                current.push({
+                    node: 'Cluster',
+                    severity: 'warning',
+                    category: 'consistency',
+                    subject: `shard ${diff.shard_id}`,
+                    title: `Nodes disagree: ${this.formatDiffType(diff.diff_type)}`,
+                    detail: diff.description + (diff.node_a_value && diff.node_b_value
+                        ? ` (${diff.node_a_value} vs ${diff.node_b_value})` : ''),
+                });
+            }
+            current.push(...this.findDivergedShards());
+
+            const now = Date.now();
+            const history = {};
+            for (const [key, issue] of Object.entries(this.issueHistory)) {
+                history[key] = { ...issue, active: false };
+            }
+            for (const issue of current) {
+                const key = [issue.node, issue.category, issue.subject, issue.title].join('|');
+                const known = history[key];
+                // An issue that comes back starts anew
+                const firstSeen = known && this.issueHistory[key].active ? known.firstSeen : now;
+                history[key] = { ...issue, key, active: true, firstSeen, lastSeen: now };
+            }
+            // Keep the latest resolved issues
+            this.issueHistory = Object.fromEntries(
+                Object.entries(history)
+                    .sort(([, a], [, b]) => b.active - a.active || b.lastSeen - a.lastSeen)
+                    .filter(([, issue], idx) => issue.active || idx < current.length + 50)
+            );
+            this.issuesLoaded = true;
+        },
+
+        // Replicas that applied the same log but hold a different number of entries.
+        // The nodes are not read at the same moment, so writes and expiring entries
+        // cause short differences. Only report those that last.
+        findDivergedShards() {
+            const replicas = {};
+            for (const node of this.nodes.filter(n => n.data && !n.error)) {
+                for (const shard of node.data.shards) {
+                    if (shard.applied_index === null || shard.state !== 'active') continue;
+                    (replicas[shard.shard_id] ||= []).push({ node: node.node_id, shard });
+                }
+            }
+            const since = this.divergedSince || {};
+            this.divergedSince = {};
+            const issues = [];
+            for (const [id, list] of Object.entries(replicas)) {
+                const sameLog = new Set(list.map(r => r.shard.applied_index)).size === 1;
+                const sameCount = new Set(list.map(r => r.shard.entry_count)).size === 1;
+                if (!sameLog || sameCount) continue;
+                this.divergedSince[id] = since[id] || Date.now();
+                if (Date.now() - this.divergedSince[id] < 10000) continue;
+                issues.push({
+                    node: 'Cluster',
+                    severity: 'warning',
+                    category: 'consistency',
+                    subject: `shard ${id}`,
+                    title: 'Replicas hold different data',
+                    detail: 'Same log position, but the entry counts are '
+                        + list.map(r => `${r.shard.entry_count} on node ${r.node}`).join(', '),
+                });
+            }
+            return issues;
+        },
+
+        get activeIssues() {
+            const order = ['critical', 'degraded', 'warning', 'info'];
+            return Object.values(this.issueHistory)
+                .filter(issue => issue.active)
+                .sort((a, b) => (a.cumulative || false) - (b.cumulative || false)
+                    || order.indexOf(a.severity) - order.indexOf(b.severity)
+                    || a.key.localeCompare(b.key, undefined, { numeric: true }));
+        },
+
+        get resolvedIssues() {
+            return this.groupIssues(Object.values(this.issueHistory)
+                .filter(issue => !issue.active)
+                .sort((a, b) => b.lastSeen - a.lastSeen));
+        },
+
+        // Show the same problem of several shards or nodes only once
+        groupIssues(issues) {
+            const groups = new Map();
+            for (const issue of issues) {
+                const key = [issue.severity, issue.category, issue.title, issue.detail].join('|');
+                const group = groups.get(key);
+                if (!group) {
+                    groups.set(key, {
+                        ...issue, key, nodes: new Set([issue.node]), subjects: new Set([issue.subject]),
+                    });
+                    continue;
+                }
+                group.nodes.add(issue.node);
+                group.subjects.add(issue.subject);
+                group.firstSeen = Math.min(group.firstSeen, issue.firstSeen);
+                group.lastSeen = Math.max(group.lastSeen, issue.lastSeen);
+            }
+            return [...groups.values()];
+        },
+
+        // For example `Node 1, 2 / shard 0, 1, 5`
+        issuePlace(group) {
+            const join = names => [...names].reduce((text, name) => {
+                const [, prefix, id] = name.match(/^(\w+ )(\d+)$/) || [];
+                return text && prefix && text.startsWith(prefix) ? `${text}, ${id}` : (text ? `${text}, ${name}` : name);
+            }, '');
+            return `${join(group.nodes)} / ${join(group.subjects)}`;
+        },
+
+        // Overall state, without information and counts of past events
+        get clusterStatus() {
+            if (!this.issuesLoaded) return 'loading';
+            const current = this.activeIssues.filter(i => !i.cumulative && i.severity !== 'info');
+            return current.length > 0 ? current[0].severity : 'healthy';
+        },
+
+        countIssues(severity) {
+            return this.groupIssues(this.activeIssues).filter(i => i.severity === severity).length;
+        },
+
+        get selectedNode() {
+            const node = this.nodes.find(n => n.node_id === this.selectedNodeId);
+            return node && node.data ? node.data : null;
+        },
+
+        // Shards of a node without those that are removed and only wait to be deleted
+        liveShards(data) {
+            return data.shards.filter(s => !s.delete_at_ms);
+        },
+
+        removedShards(data) {
+            return data.shards.filter(s => s.delete_at_ms);
+        },
+
+        // The same for the comparison, which does not say what is removed.
+        // Keep a removed shard the nodes disagree about.
+        comparedShards(node) {
+            const known = this.nodes.flatMap(n => n.data ? this.removedShards(n.data) : []);
+            const removed = new Set(known.map(s => s.shard_id));
+            return node.shards.filter(s => !removed.has(s.shard_id) || s.slot_count > 0
+                || this.clusterComparison.differences.some(d => d.shard_id === s.shard_id));
+        },
+
+        formatRemoved(data) {
+            return this.removedShards(data).map(s => {
+                const seconds = Math.max(0, Math.round((s.delete_at_ms - Date.now()) / 1000));
+                return `S${s.shard_id} is removed and empty, it will be deleted `
+                    + (seconds > 0 ? `in ${Math.floor(seconds / 60)}m ${seconds % 60}s` : 'shortly');
+            }).join('. ');
+        },
+
+        nodeStatus(node) {
+            if (node.error) return 'critical';
+            return node.data.status || 'healthy';
+        },
+
+        nodeName(id) {
+            return id === null || id === undefined ? 'none' : `N${id}`;
+        },
+
+        formatReplicas(shard) {
+            if (!shard.is_leader || shard.replicas.length === 0) return '-';
+            return shard.replicas
+                .map(r => `N${r.node_id}: ${r.lag === 0 ? 'in sync' : r.lag + ' behind'}`)
+                .join(', ');
+        },
+
+        formatBytes(n) {
+            if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
+            if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+            return `${n || 0} B`;
+        },
+
+        formatAge(ms) {
+            const seconds = Math.max(0, Math.round((Date.now() - ms) / 1000));
+            if (seconds < 60) return `${seconds}s`;
+            if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+            return `${Math.floor(seconds / 3600)}h ${Math.floor(seconds % 3600 / 60)}m`;
         },
 
         // Connect to SSE endpoint
@@ -148,7 +423,6 @@ document.addEventListener('alpine:init', () => {
                 this.totalShards = multiraft.total_shards;
                 this.activeShards = multiraft.active_shards;
                 this.localLeaderShards = multiraft.local_leader_shards;
-                this.operationsPerSec = multiraft.operations_per_sec;
 
                 // Fetch shards
                 if (this.multiraftEnabled) {
@@ -205,6 +479,13 @@ document.addEventListener('alpine:init', () => {
 
         // Update handlers
         updateMetrics(data) {
+            const ops = data.get_total + data.put_total + data.delete_total;
+            const now = performance.now();
+            if (this.lastOps && now > this.lastOps.time) {
+                this.operationsPerSec =
+                    Math.max(0, ops - this.lastOps.ops) * 1000 / (now - this.lastOps.time);
+            }
+            this.lastOps = { ops, time: now };
             this.getTotal = data.get_total;
             this.hits = data.get_hits;
             this.misses = data.get_misses;
@@ -493,7 +774,7 @@ document.addEventListener('alpine:init', () => {
             if (val === null || val === undefined) return '-';
 
             // Handle special cases
-            if (metric.name.includes('rate') || metric.name.includes('ratio')) {
+            if (metric.name.endsWith('_rate')) {
                 return (val * 100).toFixed(1) + '%';
             }
             if (metric.name.includes('is_leader')) {

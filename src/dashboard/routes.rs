@@ -3,26 +3,32 @@
 use axum::{
     extract::Path,
     routing::{delete, get, post},
-    Router,
+    Extension, Router,
 };
 use std::sync::Arc;
+use std::time::Duration;
 use tower_http::cors::{Any, CorsLayer};
 
 use crate::cache::DistributedCache;
+use crate::dashboard::config::DashboardConfig;
 use crate::dashboard::handlers::{
     cache::{delete_cache_value, get_cache_stats, get_cache_value, put_cache_value},
     cluster::{get_cluster_nodes, get_cluster_status, health_check},
+    diagnostics::{get_diagnostics, get_logs},
     metrics::{get_comprehensive_metrics, get_metrics, get_prometheus_metrics},
     multiraft::{
         add_shard, get_cluster_shards_comparison, get_multiraft_stats, get_shard_leaders,
         get_shard_routing, get_shards, get_slot_status, remove_shard,
     },
 };
-use crate::dashboard::sse::events_stream;
+use crate::dashboard::sse::{events_stream, UpdateInterval};
 use crate::dashboard::static_files::serve_static;
 
 /// Build the router with all dashboard routes.
-pub fn build_router(cache: Arc<DistributedCache>) -> Router {
+pub fn build_router(cache: Arc<DistributedCache>, config: &DashboardConfig) -> Router {
+    // Leave a pause between updates even if the interval is set to 0
+    let update_interval = Duration::from_millis(config.update_interval_ms.max(1));
+
     // CORS configuration for development
     let cors = CorsLayer::new()
         .allow_origin(Any)
@@ -39,6 +45,9 @@ pub fn build_router(cache: Arc<DistributedCache>) -> Router {
         // Cluster status
         .route("/cluster/status", get(get_cluster_status))
         .route("/cluster/nodes", get(get_cluster_nodes))
+        // Diagnostics
+        .route("/diagnostics", get(get_diagnostics))
+        .route("/logs", get(get_logs))
         // Metrics
         .route("/metrics", get(get_metrics))
         .route("/metrics/prometheus", get(get_prometheus_metrics))
@@ -69,5 +78,7 @@ pub fn build_router(cache: Arc<DistributedCache>) -> Router {
         .nest("/api", api_routes)
         .route("/", get(|| async { serve_static("index.html").await }))
         .route("/*path", static_handler)
+        .layer(Extension(UpdateInterval(update_interval)))
+        .layer(Extension(Arc::new(config.clone())))
         .layer(cors)
 }

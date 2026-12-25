@@ -3,41 +3,36 @@
 pub mod router;
 pub mod storage;
 
+use crate::checkpoint::{CheckpointManager, SnapshotInfo};
 use crate::cluster::{ClusterDiscovery, ClusterEvent, ClusterMembership, NoOpClusterDiscovery};
-use crate::config::CacheConfig;
+use crate::config::{CacheConfig, PeerManagementConfig};
 use crate::consensus::{CacheStateMachine, RaftNode, TransportConfig};
 use crate::error::{Error, Result};
 use crate::metrics::CacheMetrics;
-use crate::multiraft::{MultiRaftBuilder, MultiRaftCoordinator};
+use crate::multiraft::{MultiRaftBuilder, MultiRaftCoordinator, ShardState};
 use crate::network::router::{MainRaftAdapter, NodeMessageRouter};
-use crate::network::rpc::{ForwardResponse, ForwardedCommand};
+use crate::network::rpc::{
+    first_request_id, ForwardResponse, ForwardedCommand, ShardForwardResponse,
+};
 use crate::network::{Message, MessageHandler, NetworkServer};
-use crate::types::{CacheCommand, CacheStats, ClusterStatus, NodeId};
+use crate::types::{CacheCommand, CacheStats, ClusterStatus, NodeId, TopologyClaim};
 use crate::{counter_inc, gauge_set, histogram_record, histogram_record_duration};
 use bytes::Bytes;
 use dashmap::DashMap;
 use parking_lot::Mutex;
+use raft::prelude::ConfChangeType;
 use router::CacheRouter;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use storage::CacheStorage;
+use storage::{CacheStorage, StoredRead};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 /// Type alias for pending forward requests map.
 /// Maps request_id -> (response sender, creation time for cleanup).
 type PendingForwardsMap = Arc<DashMap<u64, (oneshot::Sender<Result<Option<Bytes>>>, Instant)>>;
-
-/// Type alias for checkpoint initialization result.
-/// Contains (snapshot_for_recovery, checkpoint_manager).
-type CheckpointInitResult = (
-    Option<(
-        crate::checkpoint::SnapshotInfo,
-        Arc<crate::checkpoint::CheckpointManager>,
-    )>,
-    Option<Arc<crate::checkpoint::CheckpointManager>>,
-);
 
 /// The main distributed cache instance.
 ///
@@ -56,6 +51,9 @@ pub struct DistributedCache {
     /// Raft consensus node (for single mode, also accessible via router).
     raft: Arc<RaftNode>,
 
+    /// Connections to all peers, shared by the main Raft group and the shards.
+    node_router: Arc<NodeMessageRouter>,
+
     /// Cluster membership manager.
     membership: Arc<ClusterMembership>,
 
@@ -70,6 +68,9 @@ pub struct DistributedCache {
 
     /// Network server shutdown signal sender.
     shutdown_tx: mpsc::Sender<()>,
+
+    /// Network server task, awaited on shutdown.
+    server_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
 
     /// Raft tick loop shutdown sender.
     tick_shutdown_tx: mpsc::Sender<()>,
@@ -127,18 +128,18 @@ impl DistributedCache {
             }
         }
 
-        // Initialize checkpoint manager and look for existing snapshots to recover from
-        let (recovered_index, checkpoint_manager) = Self::init_checkpoint(&config, &storage);
-
-        // Create Raft config with correct applied index for recovery
+        // Initialize checkpoint manager and recover from the latest usable snapshot.
+        // Raft must only skip log entries that really are in the state machine, so
+        // load the data before telling Raft where to continue.
+        let checkpoint_manager = Self::init_checkpoint(&config, &storage);
         let mut raft_config = config.raft.clone();
-        if let Some((ref info, _)) = recovered_index {
-            raft_config.applied = info.raft_index;
-            info!(
-                node_id = config.node_id,
-                applied = info.raft_index,
-                "Setting Raft applied index from snapshot for recovery"
-            );
+        if let Some(manager) = &checkpoint_manager {
+            if Self::uses_persistent_storage(&config) {
+                if let Some(info) = Self::load_latest_checkpoint(&config, manager, &storage).await {
+                    state_machine.set_recovered_state(info.raft_index, info.raft_term);
+                    raft_config.applied = info.raft_index;
+                }
+            }
         }
 
         // Create node-wide message router FIRST - this is shared between main Raft and per-shard Raft
@@ -173,39 +174,18 @@ impl DistributedCache {
             raft.set_checkpoint_manager(manager);
         }
 
-        // Load snapshot data into cache if recovering
-        if let Some((info, manager)) = recovered_index {
-            info!(
-                node_id = config.node_id,
-                path = %info.path.display(),
-                "Loading snapshot data"
-            );
-            match manager.load_snapshot(&info.path).await {
-                Ok(loaded_index) => {
-                    // Update state machine's applied state
-                    state_machine.set_recovered_state(info.raft_index, info.raft_term);
-                    info!(
-                        node_id = config.node_id,
-                        loaded_index = loaded_index,
-                        "Snapshot loaded successfully"
-                    );
-                }
-                Err(e) => {
-                    warn!(
-                        node_id = config.node_id,
-                        error = %e,
-                        "Failed to load snapshot data"
-                    );
-                }
-            }
-        }
+        // The leader may have sent this node a snapshot newer than its checkpoint
+        raft.recover_from_raft_storage().await?;
+
+        // Take snapshots in the background and compact the Raft log
+        tokio::spawn(RaftNode::run_checkpoint_loop(Arc::downgrade(&raft)));
 
         // Create membership manager with default config
         let (membership, _event_rx) =
             ClusterMembership::new(config.node_id, crate::config::MembershipConfig::default());
 
         // Create pending forwards map (shared with message handler)
-        let pending_forwards = Arc::new(DashMap::new());
+        let pending_forwards: PendingForwardsMap = Arc::new(DashMap::new());
 
         // Create message handler
         let handler = Arc::new(CacheMessageHandler {
@@ -220,7 +200,8 @@ impl DistributedCache {
             get_topology_handler: parking_lot::RwLock::new(None),
             get_shard_info_handler: parking_lot::RwLock::new(None),
             slot_scan_handler: parking_lot::RwLock::new(None),
-            slot_scan_response_handler: parking_lot::RwLock::new(None),
+            migration_handler: parking_lot::RwLock::new(None),
+            shard_creation_ack_handler: parking_lot::RwLock::new(None),
             pending_shard_messages: parking_lot::Mutex::new(Vec::new()),
         });
 
@@ -228,8 +209,10 @@ impl DistributedCache {
         let (server, shutdown_tx) =
             NetworkServer::new(config.raft_addr, config.node_id, handler.clone());
 
-        tokio::spawn(async move {
-            if let Err(e) = server.run().await {
+        // Bind before returning, so that an unusable address fails the startup
+        let listener = server.bind().await?;
+        let server_handle = tokio::spawn(async move {
+            if let Err(e) = server.serve(listener).await {
                 tracing::error!(error = %e, "Network server error");
             }
         });
@@ -242,7 +225,7 @@ impl DistributedCache {
         });
 
         // Start pending forwards cleanup task (prevent memory leaks from orphaned requests)
-        let cleanup_pending_forwards = pending_forwards.clone();
+        let cleanup_pending_forwards = Arc::downgrade(&pending_forwards);
         let cleanup_timeout = config.forwarding.timeout();
         tokio::spawn(async move {
             let cleanup_interval = cleanup_timeout.max(Duration::from_secs(5));
@@ -250,9 +233,13 @@ impl DistributedCache {
             let max_age = cleanup_timeout + Duration::from_secs(5);
             loop {
                 tokio::time::sleep(cleanup_interval).await;
+                // Stop once the cache is gone
+                let Some(pending_forwards) = cleanup_pending_forwards.upgrade() else {
+                    break;
+                };
                 let now = Instant::now();
                 let mut removed = 0u64;
-                cleanup_pending_forwards.retain(|_id, (_tx, created_at)| {
+                pending_forwards.retain(|_id, (_tx, created_at)| {
                     let is_stale = now.duration_since(*created_at) > max_age;
                     if is_stale {
                         removed = removed.saturating_add(1);
@@ -293,22 +280,19 @@ impl DistributedCache {
                     let raft_for_events = raft.clone();
                     let discovery_for_events = discovery.clone();
 
-                    // Peer management defaults to false (conservative)
-                    // Users can implement custom logic in their discovery implementation
-                    let auto_add = false;
-                    let auto_remove = false;
-                    let auto_add_voters = false;
-                    let auto_remove_voters = false;
+                    let membership_for_events = membership.clone();
+
+                    // The discovery implementation decides how its events are used.
+                    // By default they do not change the Raft peers.
+                    let peer_management = discovery.lock().peer_management();
 
                     tokio::spawn(async move {
                         Self::run_discovery_event_loop(
                             discovery_for_events,
                             raft_for_events,
+                            membership_for_events,
                             shutdown_rx,
-                            auto_add,
-                            auto_remove,
-                            auto_add_voters,
-                            auto_remove_voters,
+                            peer_management,
                         )
                         .await;
                     });
@@ -333,15 +317,23 @@ impl DistributedCache {
         let router = if config.multiraft.enabled {
             // Create Multi-Raft coordinator with optional per-shard Raft
             // Pass the shared node_router so per-shard Raft shares the same connection pool
-            let builder = MultiRaftBuilder::new(config.node_id)
+            let mut builder = MultiRaftBuilder::new(config.node_id)
                 .num_shards(config.multiraft.num_shards)
                 .shard_capacity(config.multiraft.shard_capacity)
                 .total_slots(config.multiraft.total_slots)
                 .metrics(metrics.clone())
                 .local_raft_addr(config.raft_addr.to_string())
                 .per_shard_raft(config.multiraft.per_shard_raft_enabled)
+                .shard_raft_config(config.multiraft.shard_raft_config.clone())
+                .leader_broadcast_debounce(config.multiraft.leader_broadcast_debounce())
                 .with_node_router(node_router.clone())
                 .with_seed_nodes(config.seed_nodes.clone());
+            if let Some(ttl) = config.default_ttl {
+                builder = builder.default_ttl(ttl);
+            }
+            if let Some(tti) = config.default_tti {
+                builder = builder.default_tti(tti);
+            }
 
             let coordinator = if config.multiraft.auto_init_shards {
                 // Use build_and_init which handles per-shard Raft setup:
@@ -375,15 +367,17 @@ impl DistributedCache {
             router,
             storage,
             raft,
+            node_router,
             membership,
             discovery,
             metrics,
             config,
             shutdown_tx,
+            server_handle: Mutex::new(Some(server_handle)),
             tick_shutdown_tx,
             discovery_shutdown_tx,
             pending_forwards,
-            next_forward_id: AtomicU64::new(1),
+            next_forward_id: AtomicU64::new(first_request_id()),
             message_handler: handler,
         };
 
@@ -396,75 +390,77 @@ impl DistributedCache {
         Ok(cache)
     }
 
-    /// Initialize checkpoint manager and look for existing snapshots.
-    ///
-    /// Returns `(recovered_index, checkpoint_manager)` where `recovered_index`
-    /// contains snapshot info and checkpoint manager if a snapshot was found for recovery.
-    fn init_checkpoint(config: &CacheConfig, storage: &Arc<CacheStorage>) -> CheckpointInitResult {
-        use crate::checkpoint::CheckpointManager;
+    /// Check if the Raft log survives a restart.
+    fn uses_persistent_storage(config: &CacheConfig) -> bool {
+        config.raft.storage_type != crate::config::RaftStorageType::Memory
+    }
 
-        #[cfg(feature = "rocksdb-storage")]
-        let uses_persistent_storage = matches!(
-            config.raft.storage_type,
-            crate::config::RaftStorageType::RocksDb(_)
-        );
-        #[cfg(not(feature = "rocksdb-storage"))]
-        let uses_persistent_storage = false;
-
-        if config.checkpoint.enabled && uses_persistent_storage {
-            match CheckpointManager::new(config.checkpoint.clone(), storage.clone()) {
-                Ok(manager) => {
-                    let manager = Arc::new(manager);
-                    match manager.find_latest_snapshot() {
-                        Ok(Some(info)) => {
-                            info!(
-                                node_id = config.node_id,
-                                path = %info.path.display(),
-                                raft_index = info.raft_index,
-                                raft_term = info.raft_term,
-                                "Found existing snapshot for recovery"
-                            );
-                            (Some((info, manager.clone())), Some(manager))
-                        }
-                        Ok(None) => {
-                            debug!(node_id = config.node_id, "No existing snapshot found");
-                            (None, Some(manager))
-                        }
-                        Err(e) => {
-                            warn!(
-                                node_id = config.node_id,
-                                error = %e,
-                                "Failed to find snapshot"
-                            );
-                            (None, Some(manager))
-                        }
-                    }
-                }
-                Err(e) => {
-                    warn!(
-                        node_id = config.node_id,
-                        error = %e,
-                        "Failed to create checkpoint manager"
-                    );
-                    (None, None)
-                }
-            }
-        } else if config.checkpoint.enabled {
-            // Checkpointing enabled but using in-memory storage - create manager but don't recover
-            match CheckpointManager::new(config.checkpoint.clone(), storage.clone()) {
-                Ok(manager) => (None, Some(Arc::new(manager))),
-                Err(e) => {
-                    warn!(
-                        node_id = config.node_id,
-                        error = %e,
-                        "Failed to create checkpoint manager"
-                    );
-                    (None, None)
-                }
-            }
-        } else {
-            (None, None)
+    /// Create the checkpoint manager if checkpointing is enabled.
+    fn init_checkpoint(
+        config: &CacheConfig,
+        storage: &Arc<CacheStorage>,
+    ) -> Option<Arc<CheckpointManager>> {
+        if !config.checkpoint.enabled {
+            return None;
         }
+        match CheckpointManager::new(config.checkpoint.clone(), storage.clone()) {
+            Ok(manager) => Some(Arc::new(manager)),
+            Err(e) => {
+                warn!(
+                    node_id = config.node_id,
+                    error = %e,
+                    "Failed to create checkpoint manager"
+                );
+                None
+            }
+        }
+    }
+
+    /// Load the newest checkpoint that can be read into the cache.
+    ///
+    /// Falls back to older checkpoints if a file is damaged. Returns None, with
+    /// an empty cache, if there is no usable checkpoint.
+    async fn load_latest_checkpoint(
+        config: &CacheConfig,
+        manager: &CheckpointManager,
+        storage: &CacheStorage,
+    ) -> Option<SnapshotInfo> {
+        let mut snapshots = match manager.list_snapshots() {
+            Ok(snapshots) => snapshots,
+            Err(e) => {
+                warn!(node_id = config.node_id, error = %e, "Failed to list snapshots");
+                return None;
+            }
+        };
+        snapshots.sort_by_key(|info| std::cmp::Reverse(info.raft_index));
+
+        for info in snapshots {
+            match manager.load_snapshot(&info.path).await {
+                Ok(_) => {
+                    info!(
+                        node_id = config.node_id,
+                        path = %info.path.display(),
+                        raft_index = info.raft_index,
+                        raft_term = info.raft_term,
+                        "Recovered from snapshot"
+                    );
+                    return Some(info);
+                }
+                Err(e) => {
+                    warn!(
+                        node_id = config.node_id,
+                        path = %info.path.display(),
+                        error = %e,
+                        "Failed to load snapshot, trying an older one"
+                    );
+                    // A damaged file may have been loaded halfway
+                    storage.invalidate_all();
+                }
+            }
+        }
+
+        debug!(node_id = config.node_id, "No usable snapshot found");
+        None
     }
 
     /// Run the memberlist event processing loop.
@@ -474,11 +470,9 @@ impl DistributedCache {
     async fn run_discovery_event_loop(
         discovery: Arc<Mutex<Box<dyn ClusterDiscovery>>>,
         raft: Arc<RaftNode>,
+        membership: Arc<ClusterMembership>,
         mut shutdown_rx: mpsc::Receiver<()>,
-        auto_add_peers: bool,
-        auto_remove_peers: bool,
-        auto_add_voters: bool,
-        auto_remove_voters: bool,
+        peer_management: PeerManagementConfig,
     ) {
         info!("Starting cluster discovery event processing loop");
 
@@ -497,17 +491,25 @@ impl DistributedCache {
                 _ = tokio::time::sleep(Duration::from_millis(100)) => {
                     // Process any pending event
                     if let Some(event) = event {
-                        Self::handle_discovery_event(
-                            &event,
-                            &raft,
-                            auto_add_peers,
-                            auto_remove_peers,
-                            auto_add_voters,
-                            auto_remove_voters,
-                        ).await;
+                        Self::update_membership(&event, &membership);
+                        Self::handle_discovery_event(&event, &raft, &peer_management).await;
                     }
                 }
             }
+        }
+    }
+
+    /// Record a cluster discovery event in the membership manager.
+    fn update_membership(event: &ClusterEvent, membership: &ClusterMembership) {
+        match event {
+            ClusterEvent::NodeJoin {
+                node_id, raft_addr, ..
+            } => membership.handle_node_discovered(*node_id, *raft_addr),
+            ClusterEvent::NodeUpdate { node_id, metadata } => {
+                membership.handle_node_discovered(*node_id, metadata.raft_addr)
+            }
+            ClusterEvent::NodeLeave { node_id } => membership.handle_node_leave(*node_id),
+            ClusterEvent::NodeFailed { node_id } => membership.handle_node_failed(*node_id),
         }
     }
 
@@ -515,11 +517,15 @@ impl DistributedCache {
     async fn handle_discovery_event(
         event: &ClusterEvent,
         raft: &Arc<RaftNode>,
-        auto_add_peers: bool,
-        auto_remove_peers: bool,
-        auto_add_voters: bool,
-        auto_remove_voters: bool,
+        peer_management: &PeerManagementConfig,
     ) {
+        let PeerManagementConfig {
+            auto_add_peers,
+            auto_remove_peers,
+            auto_add_voters,
+            auto_remove_voters,
+        } = *peer_management;
+
         match event {
             ClusterEvent::NodeJoin {
                 node_id,
@@ -545,18 +551,9 @@ impl DistributedCache {
                         raft_addr = %raft_addr,
                         "Leader proposing ConfChange to add new voter"
                     );
-                    match raft.add_voter(*node_id, *raft_addr).await {
-                        Ok(()) => {
-                            info!(node_id = *node_id, "Successfully proposed adding voter");
-                        }
-                        Err(e) => {
-                            warn!(
-                                node_id = *node_id,
-                                error = %e,
-                                "Failed to propose adding voter"
-                            );
-                        }
-                    }
+                    raft.transport().add_peer(*node_id, *raft_addr).await;
+                    Self::change_voters(raft, ConfChangeType::AddNode, *node_id, Some(*raft_addr))
+                        .await;
                 }
             }
 
@@ -575,18 +572,7 @@ impl DistributedCache {
                         node_id = *node_id,
                         "Leader proposing ConfChange to remove voter"
                     );
-                    match raft.remove_voter(*node_id).await {
-                        Ok(()) => {
-                            info!(node_id = *node_id, "Successfully proposed removing voter");
-                        }
-                        Err(e) => {
-                            warn!(
-                                node_id = *node_id,
-                                error = %e,
-                                "Failed to propose removing voter"
-                            );
-                        }
-                    }
+                    Self::change_voters(raft, ConfChangeType::RemoveNode, *node_id, None).await;
                 }
             }
 
@@ -608,18 +594,7 @@ impl DistributedCache {
                         node_id = *node_id,
                         "Leader proposing ConfChange to remove failed voter"
                     );
-                    match raft.remove_voter(*node_id).await {
-                        Ok(()) => {
-                            info!(node_id = *node_id, "Successfully proposed removing voter");
-                        }
-                        Err(e) => {
-                            warn!(
-                                node_id = *node_id,
-                                error = %e,
-                                "Failed to propose removing voter"
-                            );
-                        }
-                    }
+                    Self::change_voters(raft, ConfChangeType::RemoveNode, *node_id, None).await;
                 }
             }
 
@@ -637,6 +612,26 @@ impl DistributedCache {
                         .await;
                 }
             }
+        }
+    }
+
+    /// Change the voters after a discovery event.
+    ///
+    /// Waits for the change, because Raft only accepts one at a time and several
+    /// nodes can join at once.
+    async fn change_voters(
+        raft: &RaftNode,
+        change_type: ConfChangeType,
+        node_id: NodeId,
+        node_addr: Option<SocketAddr>,
+    ) {
+        const CHANGE_TIMEOUT: Duration = Duration::from_secs(5);
+        match raft
+            .change_membership(change_type, node_id, node_addr, CHANGE_TIMEOUT)
+            .await
+        {
+            Ok(()) => info!(node_id, ?change_type, "Changed Raft voters"),
+            Err(e) => warn!(node_id, ?change_type, error = %e, "Failed to change Raft voters"),
         }
     }
 
@@ -705,8 +700,10 @@ impl DistributedCache {
             "result" => result_str
         );
 
-        // Also record to legacy metrics
-        self.metrics.record_get(hit, duration);
+        // Also record to legacy metrics. The Multi-Raft coordinator does it itself.
+        if !self.router.is_multi_raft() {
+            self.metrics.record_get(hit, duration);
+        }
 
         result
     }
@@ -736,7 +733,13 @@ impl DistributedCache {
     /// // vs regular read - may be stale on followers
     /// let value = cache.get(b"key").await;
     /// ```
+    ///
+    /// In Multi-Raft mode this applies to the shard that owns the key.
     pub async fn consistent_get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+        if let Some(coordinator) = self.router.coordinator() {
+            return coordinator.consistent_get(key).await;
+        }
+
         // If not leader and forwarding is enabled, forward to leader
         if !self.raft.is_leader() {
             // Check if we should forward to leader
@@ -817,6 +820,13 @@ impl DistributedCache {
         // Also update legacy metrics
         self.metrics
             .update_cache_stats(stats.entry_count, stats.weighted_size);
+        self.metrics.update_raft_stats(
+            self.raft.term(),
+            self.raft.commit_index(),
+            self.raft.applied_index(),
+            self.raft.voters().len(),
+        );
+        self.metrics.set_leader(self.raft.is_leader());
 
         stats
     }
@@ -844,9 +854,22 @@ impl DistributedCache {
     /// if this node is not the leader and forwarding is enabled, the request
     /// will be forwarded to the leader.
     pub async fn put(&self, key: impl Into<Bytes>, value: impl Into<Bytes>) -> Result<()> {
+        self.put_entry(key.into(), value.into(), None).await
+    }
+
+    /// Put a key-value pair with a custom TTL.
+    pub async fn put_with_ttl(
+        &self,
+        key: impl Into<Bytes>,
+        value: impl Into<Bytes>,
+        ttl: Duration,
+    ) -> Result<()> {
+        self.put_entry(key.into(), value.into(), Some(ttl)).await
+    }
+
+    #[allow(unused_variables)]
+    async fn put_entry(&self, key: Bytes, value: Bytes, ttl: Option<Duration>) -> Result<()> {
         let start = Instant::now();
-        let key = key.into();
-        let value = value.into();
         let node_id_str = self.config.node_id.to_string();
 
         // Validate key
@@ -866,51 +889,27 @@ impl DistributedCache {
             "node_id" => node_id_str.clone()
         );
 
-        let key_preview = String::from_utf8_lossy(&key[..std::cmp::min(key.len(), 32)]);
+        debug!(
+            node_id = self.config.node_id,
+            key = %String::from_utf8_lossy(&key[..std::cmp::min(key.len(), 32)]),
+            value_len = value.len(),
+            ?ttl,
+            multi_raft = self.router.is_multi_raft(),
+            "PUT"
+        );
 
         // In Multi-Raft mode, delegate to router which handles shard routing
         let result = if self.router.is_multi_raft() {
-            debug!(
-                node_id = self.config.node_id,
-                key = %key_preview,
-                value_len = value.len(),
-                "PUT: Routing to shard (Multi-Raft mode)"
-            );
-            self.router.put(key, value).await
-        } else {
-            // Single-Raft mode: use traditional leader forwarding
-            let command = CacheCommand::put(key.to_vec(), value.to_vec());
-
-            // Try local propose if leader, otherwise forward
-            if self.raft.is_leader() {
-                debug!(
-                    node_id = self.config.node_id,
-                    key = %key_preview,
-                    value_len = value.len(),
-                    "PUT: Submitting to Raft for replication (leader)"
-                );
-
-                let raft_result = self.raft.propose(command).await?;
-
-                debug!(
-                    node_id = self.config.node_id,
-                    key = %key_preview,
-                    raft_index = raft_result.index,
-                    raft_term = raft_result.term,
-                    "PUT: Successfully replicated via Raft"
-                );
-
-                Ok(())
-            } else {
-                info!(
-                    node_id = self.config.node_id,
-                    key = %key_preview,
-                    value_len = value.len(),
-                    "PUT: Forwarding to leader (not leader)"
-                );
-
-                self.forward_to_leader(command).await.map(|_| ())
+            match ttl {
+                Some(ttl) => self.router.put_with_ttl(key, value, ttl).await,
+                None => self.router.put(key, value).await,
             }
+        } else {
+            self.write_to_leader(match ttl {
+                Some(ttl) => CacheCommand::put_with_ttl(key.to_vec(), value.to_vec(), ttl),
+                None => CacheCommand::put(key.to_vec(), value.to_vec()),
+            })
+            .await
         };
 
         // Record metrics
@@ -922,7 +921,7 @@ impl DistributedCache {
             crate::metrics::descriptors::CACHE_PUT_TOTAL,
             "node_id" => node_id_str.clone(),
             "success" => success_str,
-            "has_ttl" => "false"
+            "has_ttl" => if ttl.is_some() { "true" } else { "false" }
         );
         histogram_record_duration!(
             crate::metrics::descriptors::CACHE_PUT_DURATION_SECONDS,
@@ -931,73 +930,31 @@ impl DistributedCache {
             "success" => success_str
         );
 
-        // Also record to legacy metrics
-        self.metrics.record_put(success, duration);
+        // Also record to legacy metrics. The Multi-Raft coordinator does it itself.
+        if !self.router.is_multi_raft() {
+            self.metrics.record_put(success, duration);
+        }
 
         result
     }
 
-    /// Put a key-value pair with a custom TTL.
-    pub async fn put_with_ttl(
-        &self,
-        key: impl Into<Bytes>,
-        value: impl Into<Bytes>,
-        ttl: Duration,
-    ) -> Result<()> {
-        let key = key.into();
-        let value = value.into();
-
-        // Validate key
-        if key.is_empty() {
-            return Err(Error::InvalidKey("key cannot be empty".to_string()));
-        }
-
-        let key_preview = String::from_utf8_lossy(&key[..std::cmp::min(key.len(), 32)]);
-
-        // In Multi-Raft mode, delegate to router which handles shard routing
-        if self.router.is_multi_raft() {
-            debug!(
-                node_id = self.config.node_id,
-                key = %key_preview,
-                value_len = value.len(),
-                ttl_ms = ttl.as_millis(),
-                "PUT_TTL: Routing to shard (Multi-Raft mode)"
-            );
-            return self.router.put_with_ttl(key, value, ttl).await;
-        }
-
-        // Single-Raft mode: use traditional leader forwarding
-        let command = CacheCommand::put_with_ttl(key.to_vec(), value.to_vec(), ttl);
-
+    /// Run a write in single-Raft mode: propose it if this node is the leader,
+    /// otherwise forward it to the leader.
+    async fn write_to_leader(&self, command: CacheCommand) -> Result<()> {
         if self.raft.is_leader() {
-            debug!(
-                node_id = self.config.node_id,
-                key = %key_preview,
-                value_len = value.len(),
-                ttl_ms = ttl.as_millis(),
-                "PUT_TTL: Submitting to Raft for replication (leader)"
-            );
-
             let result = self.raft.propose(command).await?;
-
             debug!(
                 node_id = self.config.node_id,
-                key = %key_preview,
                 raft_index = result.index,
                 raft_term = result.term,
-                "PUT_TTL: Successfully replicated via Raft"
+                "Successfully replicated via Raft"
             );
-
             Ok(())
         } else {
             debug!(
                 node_id = self.config.node_id,
-                key = %key_preview,
-                value_len = value.len(),
-                ttl_ms = ttl.as_millis(),
-                "PUT_TTL: Forwarding to leader (not leader)"
+                "Forwarding to leader (not leader)"
             );
-
             self.forward_to_leader(command).await.map(|_| ())
         }
     }
@@ -1025,35 +982,8 @@ impl DistributedCache {
             self.router.delete(&key).await
         } else {
             // Single-Raft mode: use traditional leader forwarding
-            let command = CacheCommand::delete(key.to_vec());
-
-            if self.raft.is_leader() {
-                debug!(
-                    node_id = self.config.node_id,
-                    key = %key_preview,
-                    "DELETE: Submitting to Raft for replication (leader)"
-                );
-
-                let raft_result = self.raft.propose(command).await?;
-
-                debug!(
-                    node_id = self.config.node_id,
-                    key = %key_preview,
-                    raft_index = raft_result.index,
-                    raft_term = raft_result.term,
-                    "DELETE: Successfully replicated via Raft"
-                );
-
-                Ok(())
-            } else {
-                debug!(
-                    node_id = self.config.node_id,
-                    key = %key_preview,
-                    "DELETE: Forwarding to leader (not leader)"
-                );
-
-                self.forward_to_leader(command).await.map(|_| ())
-            }
+            self.write_to_leader(CacheCommand::delete(key.to_vec()))
+                .await
         };
 
         // Record metrics
@@ -1072,8 +1002,10 @@ impl DistributedCache {
             "node_id" => node_id_str
         );
 
-        // Also record to legacy metrics
-        self.metrics.record_delete(duration);
+        // Also record to legacy metrics. The Multi-Raft coordinator does it itself.
+        if !self.router.is_multi_raft() {
+            self.metrics.record_delete(duration);
+        }
 
         result
     }
@@ -1091,32 +1023,11 @@ impl DistributedCache {
             self.router.clear().await
         } else {
             // Single-Raft mode: use traditional leader forwarding
-            let command = CacheCommand::clear();
-
-            if self.raft.is_leader() {
-                info!(
-                    node_id = self.config.node_id,
-                    "CLEAR: Submitting to Raft for replication (leader)"
-                );
-
-                let raft_result = self.raft.propose(command).await?;
-
-                info!(
-                    node_id = self.config.node_id,
-                    raft_index = raft_result.index,
-                    raft_term = raft_result.term,
-                    "CLEAR: Successfully replicated via Raft"
-                );
-
-                Ok(())
-            } else {
-                info!(
-                    node_id = self.config.node_id,
-                    "CLEAR: Forwarding to leader (not leader)"
-                );
-
-                self.forward_to_leader(command).await.map(|_| ())
-            }
+            info!(
+                node_id = self.config.node_id,
+                "CLEAR: Clearing cache (single-Raft mode)"
+            );
+            self.write_to_leader(CacheCommand::clear()).await
         };
 
         // Record metrics
@@ -1144,7 +1055,17 @@ impl DistributedCache {
                 leader: self.raft.leader_id(),
             }));
         }
+        let start = Instant::now();
+        let result = self.send_to_leader(command).await;
+        let timeout = matches!(&result, Err(Error::Timeout));
+        self.metrics
+            .record_forward(result.is_ok(), timeout, start.elapsed());
+        result
+    }
 
+    /// Execute a command on the leader, even if forwarding is disabled for
+    /// client requests.
+    async fn send_to_leader(&self, command: CacheCommand) -> Result<Option<Bytes>> {
         // Backpressure check
         let pending_count = self.pending_forwards.len();
         if pending_count >= self.config.forwarding.max_pending_forwards {
@@ -1294,16 +1215,43 @@ impl DistributedCache {
 
     // ==================== Cluster Management ====================
 
-    /// Add a peer to the Raft cluster.
+    /// Add a peer to the Raft cluster as a voter.
     ///
-    /// The node must first be discovered before it can be added.
-    pub fn add_peer(&self, node_id: NodeId) -> Result<()> {
-        self.membership.add_raft_peer(node_id)
+    /// The node must first be discovered before it can be added, and this node
+    /// must be the leader. Returns once the membership change is proposed.
+    /// Does nothing if the node already is a voter, like the seed nodes.
+    pub async fn add_peer(&self, node_id: NodeId) -> Result<()> {
+        let voters = self.raft.voters();
+        if voters.contains(&node_id) {
+            return Ok(());
+        }
+        self.membership.set_raft_peers(voters);
+        let addr = self
+            .membership
+            .get_node_addr(node_id)
+            .ok_or(crate::error::MembershipError::NodeNotDiscovered(node_id))?;
+        self.membership.add_raft_peer(node_id)?;
+
+        let result = self.raft.add_voter(node_id, addr).await;
+        if result.is_err() {
+            self.membership.set_raft_peers(self.raft.voters());
+        }
+        result
     }
 
-    /// Remove a peer from the Raft cluster.
-    pub fn remove_peer(&self, node_id: NodeId) -> Result<()> {
-        self.membership.remove_raft_peer(node_id)
+    /// Remove a voter from the Raft cluster.
+    ///
+    /// This node must be the leader. Returns once the membership change is
+    /// proposed.
+    pub async fn remove_peer(&self, node_id: NodeId) -> Result<()> {
+        self.membership.set_raft_peers(self.raft.voters());
+        self.membership.remove_raft_peer(node_id)?;
+
+        let result = self.raft.remove_voter(node_id).await;
+        if result.is_err() {
+            self.membership.set_raft_peers(self.raft.voters());
+        }
+        result
     }
 
     /// Get the current cluster status.
@@ -1313,7 +1261,7 @@ impl DistributedCache {
             leader_id: self.raft.leader_id(),
             is_leader: self.raft.is_leader(),
             term: self.raft.term(),
-            raft_peer_count: self.membership.raft_peer_count(),
+            raft_peer_count: self.raft.voters().len(),
             discovered_node_count: self.membership.discovered_nodes().len(),
             memberlist_node_count: self.memberlist_members().len(),
             commit_index: self.raft.commit_index(),
@@ -1362,9 +1310,15 @@ impl DistributedCache {
                     // Phase 2: All shard leaders must be elected
                     self.are_all_shard_leaders_elected()
                 } else {
-                    // Phase 1: Coordinator must be running and have active shards
+                    // Phase 1: Coordinator must be running and have active shards.
+                    // Shards can be added and removed later, so only the initial
+                    // set has to be complete.
+                    let shards = coordinator.shard_info();
                     coordinator.is_running()
-                        && coordinator.stats().active_shards == self.config.multiraft.num_shards
+                        && (shards.len() >= self.config.multiraft.num_shards as usize
+                            || coordinator.is_slot_routing_enabled())
+                        && shards.iter().any(|s| s.state == ShardState::Active)
+                        && shards.iter().all(|s| s.state != ShardState::Initializing)
                 }
             } else {
                 false
@@ -1383,17 +1337,21 @@ impl DistributedCache {
         if let Some(coordinator) = self.router.coordinator() {
             if coordinator.is_per_shard_raft_enabled() {
                 if let Some(manager) = coordinator.shard_raft_manager() {
-                    let num_shards = self.config.multiraft.num_shards;
-                    for shard_id in 0..num_shards {
-                        if let Some(shard_node) = manager.get_shard(shard_id) {
-                            if shard_node.leader_id().is_none() {
-                                return false;
-                            }
-                        } else {
-                            return false;
-                        }
-                    }
-                    return true;
+                    let shards = manager.all_shards();
+                    // Removed shards leave the manager, so only the initial set
+                    // has to be complete
+                    let is_complete = shards.len() >= self.config.multiraft.num_shards as usize
+                        || (coordinator.is_slot_routing_enabled() && !shards.is_empty());
+                    // A shard that is being removed may have lost its other replicas
+                    let is_removing = |shard_id| {
+                        coordinator
+                            .get_shard(shard_id)
+                            .is_some_and(|shard| shard.state() == ShardState::Removing)
+                    };
+                    return is_complete
+                        && shards
+                            .iter()
+                            .all(|s| s.leader_id().is_some() || is_removing(s.shard_id()));
                 }
             }
         }
@@ -1407,26 +1365,16 @@ impl DistributedCache {
     /// In non-Multi-Raft mode, returns `(0, 0)`.
     pub fn shard_leader_status(&self) -> (u32, u32) {
         if let Some(coordinator) = self.router.coordinator() {
-            let num_shards = self.config.multiraft.num_shards;
-
-            if coordinator.is_per_shard_raft_enabled() {
-                if let Some(manager) = coordinator.shard_raft_manager() {
-                    let mut elected = 0u32;
-                    for shard_id in 0..num_shards {
-                        if let Some(shard_node) = manager.get_shard(shard_id) {
-                            if shard_node.leader_id().is_some() {
-                                elected += 1;
-                            }
-                        }
-                    }
-                    return (elected, num_shards);
-                }
+            if let Some(manager) = coordinator.shard_raft_manager() {
+                let shards = manager.all_shards();
+                let elected = shards.iter().filter(|s| s.leader_id().is_some()).count();
+                return (elected as u32, shards.len() as u32);
             }
 
             // Phase 1: Check router's cached shard leaders
             let leaders = coordinator.shard_leaders();
-            let elected = leaders.values().filter(|l| l.is_some()).count() as u32;
-            (elected, num_shards)
+            let elected = leaders.values().filter(|l| l.is_some()).count();
+            (elected as u32, leaders.len() as u32)
         } else {
             (0, 0)
         }
@@ -1607,8 +1555,16 @@ impl DistributedCache {
             );
         }
 
-        // 8. Shutdown network server
+        // 8. Close the peer connections
+        self.node_router.shutdown().await;
+
+        // 9. Shutdown network server. Wait for it, so that the address can be
+        // used again once this returns.
         let _ = self.shutdown_tx.send(()).await;
+        let server_handle = self.server_handle.lock().take();
+        if let Some(server_handle) = server_handle {
+            let _ = server_handle.await;
+        }
 
         info!(
             node_id = self.config.node_id,
@@ -1648,8 +1604,16 @@ impl DistributedCache {
     /// - ShardRaft messages (Raft protocol messages between shard replicas)
     /// - ShardForwardedCommand messages (forwarded writes from non-leaders)
     /// - ShardForwardResponse messages (responses to forwarded commands)
+    /// - Migration messages (shard data and forwarded proposals)
     pub fn setup_shard_message_handler(&self) {
         if let Some(coordinator) = self.router.coordinator() {
+            let coord_for_migration = coordinator.clone();
+            let transport = self.raft.transport().clone();
+            self.message_handler
+                .set_migration_handler(Arc::new(move |msg| {
+                    coord_for_migration.handle_migration_message(msg, &transport)
+                }));
+
             if coordinator.is_per_shard_raft_enabled() {
                 // Set the transport on the shard forwarder so it can send messages
                 coordinator
@@ -1692,78 +1656,42 @@ impl DistributedCache {
                         );
 
                         // Get the shard and execute the command
-                        if let Some(shard) = coord.get_shard(shard_id) {
-                            match &command {
-                                crate::types::CacheCommand::Put {
-                                    key,
-                                    value,
-                                    expires_at_ms,
-                                } => {
-                                    let key_preview = String::from_utf8_lossy(
-                                        &key[..std::cmp::min(key.len(), 32)],
-                                    );
-                                    tracing::debug!(
-                                        shard_id,
-                                        key = %key_preview,
-                                        "Forward handler: executing PUT"
-                                    );
-
-                                    let key = bytes::Bytes::from(key.clone());
-                                    let value = bytes::Bytes::from(value.clone());
-
-                                    let result = if let Some(exp_ms) = expires_at_ms {
-                                        let now_ms = std::time::SystemTime::now()
-                                            .duration_since(std::time::UNIX_EPOCH)
-                                            .unwrap_or_default()
-                                            .as_millis()
-                                            as u64;
-                                        if *exp_ms > now_ms {
-                                            let ttl =
-                                                std::time::Duration::from_millis(*exp_ms - now_ms);
-                                            shard.put_with_ttl(key, value, ttl).await
-                                        } else {
-                                            Ok(())
-                                        }
-                                    } else {
-                                        shard.put(key, value).await
-                                    };
-
-                                    match &result {
-                                        Ok(()) => {
-                                            tracing::debug!(shard_id, "Forward PUT succeeded")
-                                        }
-                                        Err(e) => {
-                                            tracing::warn!(shard_id, error = %e, "Forward PUT failed")
-                                        }
-                                    }
-
-                                    match result {
-                                        Ok(()) => (true, None, None),
-                                        Err(e) => (false, None, Some(e.to_string())),
-                                    }
-                                }
-                                crate::types::CacheCommand::Delete { key } => {
-                                    match shard.delete(key).await {
-                                        Ok(()) => (true, None, None),
-                                        Err(e) => (false, None, Some(e.to_string())),
-                                    }
-                                }
-                                crate::types::CacheCommand::Get { key } => {
-                                    let value = shard.get(key).await.map(|b| b.to_vec());
-                                    (true, value, None)
-                                }
-                                crate::types::CacheCommand::Clear => {
-                                    shard.clear().await;
-                                    (true, None, None)
-                                }
-                            }
-                        } else {
+                        let Some(shard) = coord.get_shard(shard_id) else {
                             tracing::warn!(
                                 node_id = node_id,
                                 shard_id = shard_id,
                                 "Received ShardForwardedCommand for unknown shard"
                             );
-                            (false, None, Some(format!("shard {} not found", shard_id)))
+                            return ShardForwardResponse::shard_not_found(request_id, shard_id);
+                        };
+                        let result = match command {
+                            CacheCommand::Get { key } => match shard.consistent_get(&key).await {
+                                // Not an error, because a migration still reads the slot here
+                                Ok(read) => Ok(read),
+                                Err(e) => Err((e, shard.storage().slot_released_at(&key))),
+                            },
+                            command => match shard.execute_write(command).await {
+                                Ok(()) => Ok(StoredRead::default()),
+                                Err(e @ Error::SlotMoved { epoch }) => Err((e, Some(epoch))),
+                                Err(e) => Err((e, None)),
+                            },
+                        };
+                        match result {
+                            Ok(read) => ShardForwardResponse {
+                                slot_moved: read.slot_moved,
+                                is_leftover: read.is_leftover,
+                                ..ShardForwardResponse::success_with_value(
+                                    request_id,
+                                    read.value.map(|v| v.to_vec()),
+                                )
+                            },
+                            Err((e, slot_moved)) => {
+                                tracing::debug!(shard_id, error = %e, "Forwarded command failed");
+                                ShardForwardResponse {
+                                    slot_moved,
+                                    ..ShardForwardResponse::error(request_id, e.to_string())
+                                }
+                            }
                         }
                     })
                 });
@@ -1876,23 +1804,27 @@ impl DistributedCache {
                     "Slot scan handler installed (via setup_shard_message_handler)"
                 );
 
-                // 8. Set up handler for SlotScanResponse messages (routes to coordinator)
-                let coord_for_slot_scan_response = coordinator.clone();
-                let slot_scan_response_handler: SlotScanResponseHandler =
-                    Arc::new(move |response| {
-                        coord_for_slot_scan_response.handle_slot_scan_response(response)
-                    });
+                // 8. Set up handler for ShardCreationAck messages (routes to coordinator)
+                let coord_for_creation_ack = coordinator.clone();
+                let creation_ack_handler: ShardCreationAckHandler =
+                    Arc::new(move |ack| coord_for_creation_ack.handle_shard_creation_ack(ack));
                 self.message_handler
-                    .set_slot_scan_response_handler(slot_scan_response_handler);
+                    .set_shard_creation_ack_handler(creation_ack_handler);
                 debug!(
                     node_id = self.config.node_id,
-                    "Slot scan response handler installed (via setup_shard_message_handler)"
+                    "Shard creation ack handler installed (via setup_shard_message_handler)"
                 );
             }
         }
     }
 
     // ==================== Recovery/Checkpoint Operations ====================
+
+    /// Get the main Raft node.
+    #[cfg(any(test, feature = "dashboard"))]
+    pub(crate) fn raft(&self) -> &Arc<RaftNode> {
+        &self.raft
+    }
 
     /// Get the applied index (for recovery testing and monitoring).
     pub fn applied_index(&self) -> u64 {
@@ -1970,7 +1902,7 @@ impl DistributedCache {
             .coordinator()
             .ok_or_else(|| Error::Internal("Multi-Raft not enabled".to_string()))?;
 
-        coordinator.add_shard_dynamic().await
+        coordinator.add_shard_dynamic(Some(self)).await
     }
 
     /// Remove a shard dynamically (slot-based routing only).
@@ -1995,7 +1927,7 @@ impl DistributedCache {
             .coordinator()
             .ok_or_else(|| Error::Internal("Multi-Raft not enabled".to_string()))?;
 
-        coordinator.remove_shard_dynamic(shard_id).await
+        coordinator.remove_shard_dynamic(shard_id, Some(self)).await
     }
 
     /// Get a snapshot of the slot table.
@@ -2026,6 +1958,9 @@ impl DistributedCache {
     pub fn start_slot_migration(&self) {
         if let Some(coordinator) = self.router.coordinator() {
             coordinator.start_slot_migration_loop();
+            tokio::spawn(MultiRaftCoordinator::run_topology_sync(Arc::downgrade(
+                coordinator,
+            )));
         }
     }
 
@@ -2048,15 +1983,14 @@ pub type ShardMessageHandler =
 pub type ShardForwardHandler = Arc<
     dyn Fn(
             crate::network::rpc::ShardForwardedCommand,
-        ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = (bool, Option<Vec<u8>>, Option<String>)> + Send>,
-        > + Send
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = ShardForwardResponse> + Send>>
+        + Send
         + Sync,
 >;
 
 /// Callback type for handling shard forward responses.
-pub type ShardForwardResponseHandler =
-    Arc<dyn Fn(&crate::network::rpc::ShardForwardResponse) + Send + Sync>;
+pub type ShardForwardResponseHandler = Arc<dyn Fn(&ShardForwardResponse) + Send + Sync>;
 
 /// Callback type for handling shard creation broadcasts.
 /// Returns a ShardCreationAck.
@@ -2102,8 +2036,11 @@ pub type SlotScanHandler = Arc<
         + Sync,
 >;
 
-/// Handler for SlotScanResponse responses (routes to coordinator's pending_slot_scans).
-pub type SlotScanResponseHandler = Arc<dyn Fn(crate::network::rpc::SlotScanResponse) + Send + Sync>;
+/// Handler for shard migration messages.
+pub type MigrationMessageHandler = Arc<dyn Fn(Message) -> Option<Message> + Send + Sync>;
+
+/// Handler for ShardCreationAck messages (routes to the broadcast waiting for them).
+pub type ShardCreationAckHandler = Arc<dyn Fn(crate::network::rpc::ShardCreationAck) + Send + Sync>;
 
 /// Message handler that routes messages to the Raft node.
 struct CacheMessageHandler {
@@ -2128,8 +2065,10 @@ struct CacheMessageHandler {
     get_shard_info_handler: parking_lot::RwLock<Option<GetShardInfoHandler>>,
     /// Optional handler for slot scan requests (cross-node migration).
     slot_scan_handler: parking_lot::RwLock<Option<SlotScanHandler>>,
-    /// Optional handler for slot scan responses (routes to coordinator).
-    slot_scan_response_handler: parking_lot::RwLock<Option<SlotScanResponseHandler>>,
+    /// Optional handler for shard migration messages.
+    migration_handler: parking_lot::RwLock<Option<MigrationMessageHandler>>,
+    /// Optional handler for shard creation acks (routes to coordinator).
+    shard_creation_ack_handler: parking_lot::RwLock<Option<ShardCreationAckHandler>>,
     /// Pending shard messages that arrived before handler was set (limited to avoid memory issues).
     pending_shard_messages: parking_lot::Mutex<Vec<crate::network::rpc::ShardRaftMessage>>,
 }
@@ -2197,9 +2136,14 @@ impl CacheMessageHandler {
         *self.slot_scan_handler.write() = Some(handler);
     }
 
-    /// Set the slot scan response handler for routing responses to the coordinator.
-    pub fn set_slot_scan_response_handler(&self, handler: SlotScanResponseHandler) {
-        *self.slot_scan_response_handler.write() = Some(handler);
+    /// Set the handler for shard migration messages.
+    pub fn set_migration_handler(&self, handler: MigrationMessageHandler) {
+        *self.migration_handler.write() = Some(handler);
+    }
+
+    /// Set the shard creation ack handler for routing acks to the coordinator.
+    pub fn set_shard_creation_ack_handler(&self, handler: ShardCreationAckHandler) {
+        *self.shard_creation_ack_handler.write() = Some(handler);
     }
 }
 
@@ -2253,11 +2197,10 @@ impl CacheMessageHandler {
                 "ShardForwardedCommand TTL expired, rejecting to prevent infinite loop"
             );
             let transport = self.raft.transport().clone();
-            let response =
-                Message::ShardForwardResponse(crate::network::rpc::ShardForwardResponse::error(
-                    request_id,
-                    "TTL expired - forwarding loop detected",
-                ));
+            let response = Message::ShardForwardResponse(ShardForwardResponse::error(
+                request_id,
+                "TTL expired - forwarding loop detected",
+            ));
             tokio::spawn(async move {
                 if let Err(e) = transport.send_message(origin_node_id, response).await {
                     warn!(error = %e, "Failed to send TTL expired response");
@@ -2280,16 +2223,7 @@ impl CacheMessageHandler {
             );
 
             tokio::spawn(async move {
-                let (success, value, error) = handler(fwd_cmd).await;
-
-                let response =
-                    Message::ShardForwardResponse(crate::network::rpc::ShardForwardResponse {
-                        request_id,
-                        success,
-                        error,
-                        value,
-                        leader_hint: None,
-                    });
+                let response = Message::ShardForwardResponse(handler(fwd_cmd).await);
 
                 if let Err(e) = transport.send_message(origin_node_id, response).await {
                     warn!(
@@ -2443,7 +2377,7 @@ impl MessageHandler for CacheMessageHandler {
                 None
             }
 
-            Message::ShardCreationAck(ref ack) => {
+            Message::ShardCreationAck(ack) => {
                 debug!(
                     node_id = self.node_id,
                     request_id = ack.request_id,
@@ -2451,6 +2385,9 @@ impl MessageHandler for CacheMessageHandler {
                     peer_epoch = ack.local_epoch,
                     "Received ShardCreationAck"
                 );
+                if let Some(handler) = self.shard_creation_ack_handler.read().clone() {
+                    handler(ack);
+                }
                 None
             }
 
@@ -2554,28 +2491,109 @@ impl MessageHandler for CacheMessageHandler {
                 }
             }
 
-            Message::SlotScanResponse(response) => {
-                debug!(
-                    node_id = self.node_id,
-                    request_id = response.request_id,
-                    success = response.success,
-                    keys = response.keys.len(),
-                    "Received SlotScanResponse"
-                );
-                if let Some(handler) = self.slot_scan_response_handler.read().clone() {
-                    handler(response);
-                } else {
+            msg @ (Message::MigrationFetchRequest(_)
+            | Message::MigrationApplyRequest(_)
+            | Message::MigrationShardStatsRequest(_)
+            | Message::MigrationProposalForward(_)
+            | Message::MigrationProposalForwardResponse(_)) => {
+                let handler = self.migration_handler.read().clone();
+                if handler.is_none() {
                     warn!(
                         node_id = self.node_id,
-                        "Received SlotScanResponse but no handler is set"
+                        "Received migration message but no handler is set"
                     );
                 }
-                None
+                handler.and_then(|handler| handler(msg))
             }
 
-            // All other messages (Raft, Client, Ping, Migration, etc.) go to RaftNode
+            // All other messages (Raft, Client, Ping, etc.) go to RaftNode
             other => self.raft.handle_message(other),
         }
+    }
+}
+
+/// Orders topology changes through the main Raft group.
+#[async_trait::async_trait]
+impl crate::multiraft::TopologyEpochs for DistributedCache {
+    async fn claim_next(
+        &self,
+        coordinator: &crate::multiraft::MultiRaftCoordinator,
+    ) -> Result<u64> {
+        /// How long to wait for the main Raft group to have a leader.
+        const NO_LEADER_TIMEOUT: Duration = Duration::from_secs(15);
+        const RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
+        let mut claim = None;
+        let mut failing_since: Option<Instant> = None;
+        loop {
+            match self.try_claim_topology_epoch(coordinator, &mut claim).await {
+                Ok(Some(epoch)) => return Ok(epoch),
+                Ok(None) => {
+                    failing_since = None;
+                    debug!(
+                        node_id = self.config.node_id,
+                        "Another node is changing the topology, trying again"
+                    );
+                }
+                // There is no leader right after the start and after a failure
+                Err(e) => {
+                    let since = *failing_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= NO_LEADER_TIMEOUT {
+                        return Err(e);
+                    }
+                    debug!(
+                        node_id = self.config.node_id,
+                        error = %e,
+                        "Failed to claim a topology epoch, trying again"
+                    );
+                    tokio::time::sleep(RETRY_INTERVAL).await;
+                }
+            }
+        }
+    }
+}
+
+impl DistributedCache {
+    /// Try once to claim the next topology epoch.
+    ///
+    /// Returns None if another node was faster. `claim` is the last claim this
+    /// change has made. It may have been committed although proposing it failed.
+    async fn try_claim_topology_epoch(
+        &self,
+        coordinator: &crate::multiraft::MultiRaftCoordinator,
+        claim: &mut Option<TopologyClaim>,
+    ) -> Result<Option<u64>> {
+        /// How long the node with the previous claim has to make its change. It may
+        /// have crashed, so do not wait forever.
+        const PREVIOUS_CHANGE_TIMEOUT: Duration = Duration::from_secs(10);
+
+        self.raft.catch_up_with_leader().await?;
+        let current = self.raft.state_machine().topology_claim();
+        if *claim == Some(current) {
+            return Ok(Some(current.epoch));
+        }
+
+        let deadline = Instant::now() + PREVIOUS_CHANGE_TIMEOUT;
+        while coordinator.get_slot_table_epoch() < current.epoch && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let new_claim = TopologyClaim {
+            epoch: current.epoch.max(coordinator.get_slot_table_epoch()) + 1,
+            node_id: self.config.node_id,
+            nonce: rand::random(),
+        };
+        *claim = Some(new_claim);
+        let command = CacheCommand::ClaimTopologyEpoch(new_claim);
+        if self.raft.is_leader() {
+            self.raft.propose(command).await?;
+        } else {
+            self.send_to_leader(command).await?;
+        }
+
+        self.raft.catch_up_with_leader().await?;
+        let won = self.raft.state_machine().topology_claim() == new_claim;
+        Ok(won.then_some(new_claim.epoch))
     }
 }
 
@@ -2592,12 +2610,18 @@ impl std::fmt::Debug for DistributedCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::RaftConfig;
     use std::net::SocketAddr;
+
+    /// Reserve a free local address, because the tests run in parallel.
+    fn free_addr() -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], crate::testing::allocate_port()))
+    }
 
     fn test_config(node_id: NodeId) -> CacheConfig {
         CacheConfig {
             node_id,
-            raft_addr: format!("127.0.0.1:{}", 19000 + node_id).parse().unwrap(),
+            raft_addr: free_addr(),
             ..Default::default()
         }
     }
@@ -2608,7 +2632,7 @@ mod tests {
     ) -> CacheConfig {
         CacheConfig {
             node_id,
-            raft_addr: format!("127.0.0.1:{}", 19000 + node_id).parse().unwrap(),
+            raft_addr: free_addr(),
             seed_nodes,
             ..Default::default()
         }
@@ -2650,6 +2674,10 @@ mod tests {
         let status = cache.cluster_status();
         assert_eq!(status.node_id, 1);
         assert_eq!(status.raft_peer_count, 1);
+
+        // Adding a node that already votes changes nothing
+        cache.add_peer(1).await.unwrap();
+        assert!(cache.add_peer(9).await.is_err(), "node 9 is unknown");
     }
 
     #[tokio::test]
@@ -2693,10 +2721,6 @@ mod tests {
             (30u64, "127.0.0.1:19030".parse().unwrap()),
         ];
         let config = test_config_with_peers(20, seed_nodes);
-
-        // Override raft_addr for node 20
-        let mut config = config;
-        config.raft_addr = "127.0.0.1:19020".parse().unwrap();
 
         let cache = DistributedCache::new(config).await.unwrap();
 
@@ -2815,5 +2839,180 @@ mod tests {
             status.memberlist_node_count, 1,
             "Local node should be counted"
         );
+    }
+
+    async fn wait_until_leader(cache: &DistributedCache) {
+        for _ in 0..200 {
+            if cache.is_leader() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("node {} did not become leader", cache.node_id());
+    }
+
+    #[tokio::test]
+    async fn test_address_in_use_is_reported() {
+        let raft_addr = free_addr();
+        let config = || CacheConfig::new(1, raft_addr);
+        let cache = DistributedCache::new(config()).await.unwrap();
+
+        assert!(DistributedCache::new(config()).await.is_err());
+
+        // The address is free again as soon as shutdown returns
+        cache.shutdown().await;
+        let cache = DistributedCache::new(config()).await.unwrap();
+        cache.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_consistent_get_reads_own_write() {
+        let mut config = test_config(1);
+        config.raft = RaftConfig::fast_for_tests();
+        let cache = DistributedCache::new(config).await.unwrap();
+        wait_until_leader(&cache).await;
+
+        cache.put("key", "value").await.unwrap();
+        let value = cache.consistent_get(b"key").await.unwrap();
+        assert_eq!(value, Some(Bytes::from("value")));
+        cache.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_consistent_get_with_multiraft() {
+        let mut config = test_config(1);
+        config.raft = RaftConfig::fast_for_tests();
+        config.multiraft.enabled = true;
+        config.multiraft.num_shards = 4;
+        config.multiraft.auto_init_shards = true;
+        let cache = DistributedCache::new(config).await.unwrap();
+        wait_until_leader(&cache).await;
+
+        cache.put("key", "value").await.unwrap();
+        let value = cache.consistent_get(b"key").await.unwrap();
+        assert_eq!(value, Some(Bytes::from("value")));
+        cache.shutdown().await;
+    }
+
+    #[cfg(feature = "rocksdb-storage")]
+    #[tokio::test]
+    async fn test_restart_with_rocksdb() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("raft").to_string_lossy().to_string();
+        let config = || CacheConfig {
+            raft: RaftConfig {
+                storage_type: crate::config::RaftStorageType::RocksDb(
+                    crate::config::RocksDbConfig::new(path.clone()),
+                ),
+                ..RaftConfig::fast_for_tests()
+            },
+            checkpoint: crate::checkpoint::CheckpointConfig::new(dir.path().join("checkpoints")),
+            ..test_config(1)
+        };
+
+        // Restart twice, so that the second one also starts from a checkpoint
+        for round in 0..3 {
+            let cache = DistributedCache::new(config()).await.unwrap();
+            wait_until_leader(&cache).await;
+            for i in 0..round * 10 {
+                let value = cache.consistent_get(format!("key{}", i).as_bytes()).await;
+                assert_eq!(value.unwrap(), Some(Bytes::from("value")), "key{}", i);
+            }
+            for i in round * 10..(round + 1) * 10 {
+                cache.put(format!("key{}", i), "value").await.unwrap();
+            }
+            cache.shutdown().await;
+        }
+    }
+
+    /// A follower with in-memory storage restarts with an empty log.
+    #[tokio::test]
+    async fn test_follower_restart_with_memory_storage() {
+        let addrs: Vec<(NodeId, SocketAddr)> = (1..=3).map(|id| (id, free_addr())).collect();
+        let start = |id: NodeId| {
+            let peers = addrs.iter().copied().filter(|(peer, _)| *peer != id);
+            DistributedCache::new(CacheConfig {
+                node_id: id,
+                raft_addr: addrs[id as usize - 1].1,
+                seed_nodes: peers.collect(),
+                raft: RaftConfig::fast_for_tests(),
+                ..Default::default()
+            })
+        };
+        let mut nodes = Vec::new();
+        for id in 1..=3 {
+            nodes.push(start(id).await.unwrap());
+        }
+
+        let mut leader = None;
+        for _ in 0..200 {
+            leader = nodes.iter().position(|node| node.is_leader());
+            if leader.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let leader = leader.expect("a leader should be elected");
+        for i in 0..10 {
+            nodes[leader]
+                .put(format!("key{}", i), "value")
+                .await
+                .unwrap();
+        }
+
+        // Restart a follower while the leader stays the same
+        let follower = (leader + 1) % 3;
+        nodes[follower].shutdown().await;
+        nodes[follower] = start(follower as NodeId + 1).await.unwrap();
+
+        // It must catch up without any new writes
+        for _ in 0..200 {
+            if nodes[follower].get(b"key9").await.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        for i in 0..10 {
+            let value = nodes[follower].get(format!("key{}", i).as_bytes()).await;
+            assert_eq!(value, Some(Bytes::from("value")), "key{}", i);
+        }
+        for node in &nodes {
+            node.shutdown().await;
+        }
+    }
+
+    /// Other nodes keep their responses while this one restarts.
+    #[tokio::test]
+    async fn test_forward_ids_are_not_used_again_after_a_restart() {
+        let mut first_ids = Vec::new();
+        for _ in 0..2 {
+            let cache = DistributedCache::new(test_config(1)).await.unwrap();
+            first_ids.push(cache.next_forward_id.load(Ordering::SeqCst));
+            cache.shutdown().await;
+        }
+        assert_ne!(first_ids[0], first_ids[1]);
+    }
+
+    #[tokio::test]
+    async fn test_each_operation_is_counted_once() {
+        for multiraft in [false, true] {
+            let mut config = test_config(1);
+            config.multiraft.enabled = multiraft;
+            config.multiraft.num_shards = 2;
+            let cache = DistributedCache::new(config).await.unwrap();
+            wait_until_leader(&cache).await;
+
+            cache.put("k", "v").await.unwrap();
+            cache.get(b"k").await;
+            cache.get(b"missing").await;
+            cache.delete("k").await.unwrap();
+
+            let metrics = cache.metrics().snapshot();
+            assert_eq!(metrics.put_total, 1);
+            assert_eq!(metrics.get_total, 2);
+            assert_eq!(metrics.get_hits, 1);
+            assert_eq!(metrics.delete_total, 1);
+            cache.shutdown().await;
+        }
     }
 }

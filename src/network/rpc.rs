@@ -1,5 +1,7 @@
 //! RPC message types for network communication.
 
+use crate::network::framing;
+use crate::network::server::MAX_MESSAGE_SIZE;
 use crate::types::{CacheCommand, NodeId};
 use protobuf::Message as ProtoMessage;
 use raft::prelude::Message as RaftMessage;
@@ -458,6 +460,13 @@ pub struct ShardForwardResponse {
     /// Shard leader hint if we're not the leader.
     /// Contains (shard_id, leader_node_id) for retrying.
     pub leader_hint: Option<(ShardId, NodeId)>,
+
+    /// Set if the shard has given the key's slot to another shard, to the topology
+    /// epoch of that move.
+    pub slot_moved: Option<u64>,
+
+    /// See `StoredRead::is_leftover`.
+    pub is_leftover: bool,
 }
 
 impl ShardForwardResponse {
@@ -469,6 +478,8 @@ impl ShardForwardResponse {
             error: None,
             value: None,
             leader_hint: None,
+            slot_moved: None,
+            is_leftover: false,
         }
     }
 
@@ -480,6 +491,8 @@ impl ShardForwardResponse {
             error: None,
             value,
             leader_hint: None,
+            slot_moved: None,
+            is_leftover: false,
         }
     }
 
@@ -491,6 +504,8 @@ impl ShardForwardResponse {
             error: Some(error.into()),
             value: None,
             leader_hint: None,
+            slot_moved: None,
+            is_leftover: false,
         }
     }
 
@@ -502,6 +517,8 @@ impl ShardForwardResponse {
             error: Some(format!("Not leader for shard {}", shard_id)),
             value: None,
             leader_hint: leader.map(|l| (shard_id, l)),
+            slot_moved: None,
+            is_leftover: false,
         }
     }
 
@@ -513,6 +530,8 @@ impl ShardForwardResponse {
             error: Some(format!("Shard {} not found on this node", shard_id)),
             value: None,
             leader_hint: None,
+            slot_moved: None,
+            is_leftover: false,
         }
     }
 }
@@ -1050,23 +1069,21 @@ pub struct TopologyResponse {
     /// Complete slot assignments: (slot_id, owner_shard_id).
     /// This is the full slot table state.
     pub slot_assignments: Vec<(u16, ShardId)>,
+    /// Slots whose data is still being copied.
+    pub migrating_slots: Vec<MigratingSlot>,
+    /// Those of `shard_ids` that are being removed.
+    pub draining_shard_ids: Vec<ShardId>,
 }
 
-impl TopologyResponse {
-    /// Create a new topology response.
-    pub fn new(
-        request_id: u64,
-        current_epoch: u64,
-        shard_ids: Vec<ShardId>,
-        slot_assignments: Vec<(u16, ShardId)>,
-    ) -> Self {
-        Self {
-            request_id,
-            current_epoch,
-            shard_ids,
-            slot_assignments,
-        }
-    }
+/// A slot in a `TopologyResponse` whose data is still being copied to its owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigratingSlot {
+    /// The slot ID.
+    pub slot_id: u16,
+    /// The shard the data comes from.
+    pub from: ShardId,
+    /// When the migration started (ms since epoch).
+    pub started_at: u64,
 }
 
 /// Request for shard information (for dashboard cluster comparison).
@@ -1224,6 +1241,29 @@ impl SlotScanResponse {
     }
 }
 
+impl Message {
+    /// Whether this is a Raft message that takes several frames, usually a snapshot.
+    ///
+    /// Sending it can take longer than an election timeout, so it must not go over the
+    /// connection that carries the heartbeats.
+    pub(crate) fn is_large_raft_message(&self) -> bool {
+        let data = match self {
+            Message::Raft(msg) => &msg.data,
+            Message::ShardRaft(msg) => &msg.raft_message.data,
+            _ => return false,
+        };
+        data.len() > MAX_MESSAGE_SIZE
+    }
+}
+
+/// The first ID for requests whose responses come as messages of their own.
+///
+/// Other nodes keep such a response while this node restarts. The IDs start at a random
+/// point, so that it does not match a request of the new process.
+pub(crate) fn first_request_id() -> u64 {
+    (u64::from(rand::random::<u32>()) << 32) | 1
+}
+
 /// Encode a message to bytes.
 pub fn encode_message(msg: &Message) -> Result<Vec<u8>, bincode::Error> {
     bincode::serialize(msg)
@@ -1240,9 +1280,14 @@ pub fn encode_message_into(
 ) -> Result<usize, bincode::Error> {
     // First, calculate the serialized size
     let size = bincode::serialized_size(msg)? as usize;
+    let framed_len = framing::framed_len(size);
+    buffer.reserve(framed_len);
 
-    // Reserve space for length prefix + message
-    buffer.reserve(4 + size);
+    if size > MAX_MESSAGE_SIZE {
+        // Goes into several frames
+        framing::put_frames(&encode_message(msg)?, buffer);
+        return Ok(framed_len);
+    }
 
     // Write length prefix
     buffer.extend_from_slice(&(size as u32).to_be_bytes());
@@ -1255,7 +1300,7 @@ pub fn encode_message_into(
     let mut cursor = std::io::Cursor::new(&mut buffer[start..]);
     bincode::serialize_into(&mut cursor, msg)?;
 
-    Ok(4 + size)
+    Ok(framed_len)
 }
 
 /// Decode a message from bytes.
@@ -1266,12 +1311,8 @@ pub fn decode_message(data: &[u8]) -> Result<Message, bincode::Error> {
 /// Frame a message with length prefix for TCP transmission.
 pub fn frame_message(msg: &Message) -> Result<Vec<u8>, bincode::Error> {
     let data = encode_message(msg)?;
-    let len = data.len() as u32;
-
-    let mut framed = Vec::with_capacity(4 + data.len());
-    framed.extend_from_slice(&len.to_be_bytes());
-    framed.extend_from_slice(&data);
-
+    let mut framed = Vec::with_capacity(framing::framed_len(data.len()));
+    framing::put_frames(&data, &mut framed);
     Ok(framed)
 }
 

@@ -164,6 +164,13 @@ pub trait DataTransporter: Send + Sync + std::fmt::Debug {
     /// Apply a batch of entries to the local shard.
     async fn apply_batch(&self, shard_id: ShardId, batch: TransferBatch) -> Result<()>;
 
+    /// Apply a batch of client writes to the local shard, replacing older values.
+    ///
+    /// `apply_batch` may keep the entries the shard already has instead.
+    async fn overwrite_batch(&self, shard_id: ShardId, batch: TransferBatch) -> Result<()> {
+        self.apply_batch(shard_id, batch).await
+    }
+
     /// Get the total entry count for a shard on a node.
     async fn get_shard_entry_count(&self, node_id: NodeId, shard_id: ShardId) -> Result<u64>;
 
@@ -512,14 +519,54 @@ impl MigrationOrchestrator {
     /// Execute the full migration flow for a shard.
     ///
     /// This runs all phases: streaming, catch-up, commit, and cleanup.
+    ///
+    /// A failed migration is rolled back, so that the shard can be migrated
+    /// again. A paused one stays registered and continues from the start of its
+    /// streaming phase when this is called after resuming.
     pub async fn execute_migration(&self, shard_id: ShardId) -> Result<()> {
         let migration = self
             .coordinator
             .get_migration(shard_id)
             .ok_or(Error::MigrationNotFound(shard_id))?;
 
+        let result = self.run_migration_phases(shard_id, &migration).await;
+        self.rate_limiter.remove_migration(migration.id);
+        match &result {
+            Ok(()) | Err(Error::MigrationPaused) => {}
+            Err(e) => self.roll_back_migration(shard_id, e).await,
+        }
+        result
+    }
+
+    /// Release everything a failed migration holds.
+    async fn roll_back_migration(&self, shard_id: ShardId, error: &Error) {
+        // Already gone if the commit phase failed the migration itself
+        if self.coordinator.is_migrating(shard_id) {
+            if let Err(e) = self
+                .coordinator
+                .fail_migration(shard_id, error.to_string())
+                .await
+            {
+                tracing::warn!(shard_id, error = %e, "Failed to record failed migration");
+            }
+        }
+        self.registry
+            .set_state(shard_id, ShardLifecycleState::Active);
+        self.placement.abort();
+        self.active_orchestrations.remove(&shard_id);
+        // The next attempt copies everything again
+        self.dual_write_tracker.clear_reconciled(shard_id);
+        self.metrics.record_migration_failed();
+    }
+
+    /// Run all phases of a migration.
+    async fn run_migration_phases(
+        &self,
+        shard_id: ShardId,
+        migration: &ShardMigration,
+    ) -> Result<()> {
         // Phase 2a: Stream data
-        self.execute_streaming(shard_id, &migration).await?;
+        self.execute_streaming(shard_id, migration).await?;
 
         // Phase 2b: Catch up
         self.execute_catchup(shard_id).await?;
@@ -549,10 +596,12 @@ impl MigrationOrchestrator {
             .get_shard_size(migration.from_node, shard_id)
             .await?;
 
-        // Start streaming phase
-        self.coordinator
-            .start_streaming(shard_id, total_entries, total_bytes)
-            .await?;
+        // Start streaming phase, unless this resumes a migration paused during it
+        if migration.phase != MigrationPhase::Streaming {
+            self.coordinator
+                .start_streaming(shard_id, total_entries, total_bytes)
+                .await?;
+        }
 
         self.update_orchestration_phase(shard_id, MigrationPhase::Streaming);
 
@@ -606,6 +655,7 @@ impl MigrationOrchestrator {
         let coordinator_for_pause = Arc::clone(&self.coordinator);
 
         let reader_handle = tokio::spawn(async move {
+            let mut result = Ok(());
             let mut last_key: Option<Vec<u8>> = None;
             let mut sequence = 0u64;
 
@@ -619,6 +669,7 @@ impl MigrationOrchestrator {
                 // Check for pause
                 if coordinator_for_pause.is_paused() {
                     reader_paused_check.store(true, Ordering::SeqCst);
+                    result = Err(Error::MigrationPaused);
                     break;
                 }
 
@@ -639,28 +690,10 @@ impl MigrationOrchestrator {
                             last_key = Some(last_entry.key.clone());
                         }
 
-                        // Send to writer (or abort if cancelled)
-                        // Use try_send first to check if channel is full, then check cancellation
-                        loop {
-                            match tx.try_send(batch.clone()) {
-                                Ok(()) => break,
-                                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                                    // Channel full - check cancellation before blocking
-                                    if cancelled_reader.load(Ordering::SeqCst) {
-                                        tracing::debug!(
-                                            shard_id,
-                                            "Reader cancelled while waiting to send"
-                                        );
-                                        return;
-                                    }
-                                    // Yield briefly then retry
-                                    tokio::task::yield_now().await;
-                                }
-                                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                                    // Writer dropped, stop reading
-                                    return;
-                                }
-                            }
+                        // Wait for room in the channel. The writer closes it on an
+                        // error, which ends the wait.
+                        if tx.send(batch).await.is_err() {
+                            return result;
                         }
 
                         if is_final {
@@ -669,10 +702,12 @@ impl MigrationOrchestrator {
                     }
                     Err(e) => {
                         tracing::error!(shard_id, error = %e, "Reader task failed");
+                        result = Err(e);
                         break;
                     }
                 }
             }
+            result
         });
 
         // Writer task runs in current task
@@ -765,16 +800,21 @@ impl MigrationOrchestrator {
             }
         }
 
-        // Wait for reader to finish
-        let _ = reader_handle.await;
+        // Wait for reader to finish. It may be waiting to send another batch.
+        drop(rx);
+        let reader_result = reader_handle
+            .await
+            .unwrap_or_else(|e| Err(Error::Internal(format!("Reader task failed: {}", e))));
 
         // Clean up rate limiter
         self.rate_limiter.remove_migration(migration_id);
 
-        // Check for errors
+        // Check for errors. If the reader stopped early, the target only has part of
+        // the data and must not take over the shard.
         if let Some(e) = writer_error {
             return Err(e);
         }
+        reader_result?;
 
         let final_transferred = total_transferred.load(Ordering::Relaxed);
         let final_bytes = bytes_transferred.load(Ordering::Relaxed);
@@ -950,6 +990,13 @@ impl MigrationOrchestrator {
             .dual_write_tracker
             .get_failures_for_reconciliation(shard_id);
 
+        if self.dual_write_tracker.is_incomplete(shard_id) {
+            return Err(Error::Internal(
+                "Some dual-write failures were dropped - migration cannot proceed safely"
+                    .to_string(),
+            ));
+        }
+
         if failures.is_empty() {
             tracing::debug!(shard_id, "No dual-write failures to reconcile");
             return Ok(());
@@ -997,7 +1044,7 @@ impl MigrationOrchestrator {
             );
 
             // Try to apply the batch
-            match transporter.apply_batch(shard_id, batch).await {
+            match transporter.overwrite_batch(shard_id, batch).await {
                 Ok(()) => {
                     // All entries in this batch succeeded
                     for failure in chunk {
@@ -1021,7 +1068,7 @@ impl MigrationOrchestrator {
                     for (failure, entry) in chunk.iter().zip(entries.into_iter()) {
                         let single_batch = TransferBatch::new(migration.id, 0, vec![entry], false);
 
-                        match transporter.apply_batch(shard_id, single_batch).await {
+                        match transporter.overwrite_batch(shard_id, single_batch).await {
                             Ok(()) => {
                                 reconciled_keys.push(failure.key.clone());
                                 tracing::debug!(
@@ -1068,7 +1115,9 @@ impl MigrationOrchestrator {
 
     /// Record a dual-write failure for later reconciliation.
     ///
-    /// Call this when a secondary write fails during dual-write mode.
+    /// Call this when a secondary write fails during dual-write mode. If a later
+    /// write of the same key succeeds, clear the failure in `dual_write_tracker`, or
+    /// reconciliation brings the older value back.
     pub fn record_dual_write_failure(
         &self,
         shard_id: ShardId,
@@ -1199,15 +1248,28 @@ impl MigrationOrchestrator {
             "Applying migration abort"
         );
 
+        // The shard may have moved on to another migration by now
+        if self
+            .coordinator
+            .get_migration(shard_id)
+            .is_some_and(|migration| migration.id != migration_id)
+        {
+            tracing::warn!(
+                %migration_id,
+                shard_id,
+                "Ignoring abort for a migration that is no longer active"
+            );
+            return Ok(());
+        }
+
         // If we have an active orchestration for this shard, cancel it
-        if let Some((_, state)) = self.active_orchestrations.remove(&shard_id) {
-            if state.migration_id == migration_id {
-                tracing::info!(
-                    %migration_id,
-                    shard_id,
-                    "Cancelled active orchestration due to abort command"
-                );
-            }
+        if self.active_orchestrations.remove(&shard_id).is_some() {
+            self.metrics.record_migration_cancelled();
+            tracing::info!(
+                %migration_id,
+                shard_id,
+                "Cancelled active orchestration due to abort command"
+            );
         }
 
         // Mark migration as cancelled in coordinator
@@ -1452,6 +1514,7 @@ impl MigrationOrchestrator {
 
         // Remove from active orchestrations
         self.active_orchestrations.remove(&shard_id);
+        self.dual_write_tracker.clear_reconciled(shard_id);
 
         self.metrics.record_migration_cancelled();
 
@@ -1604,7 +1667,7 @@ impl DataTransporter for NoOpDataTransporter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::multiraft::migration::{InMemoryMigrationStore, MigrationConfig};
+    use crate::multiraft::migration::{InMemoryMigrationStore, MigrationConfig, TransferEntry};
     use crate::multiraft::shard_placement::{MovementType, PlacementConfig};
 
     fn create_test_orchestrator() -> MigrationOrchestrator {
@@ -1776,5 +1839,105 @@ mod tests {
 
         // Should have some movements from node 4
         assert!(movements.iter().all(|m| m.from_node == 4));
+    }
+
+    /// Transporter that delivers one batch and then fails to read the next one.
+    #[derive(Debug)]
+    struct FailingSourceTransporter;
+
+    #[async_trait::async_trait]
+    impl DataTransporter for FailingSourceTransporter {
+        async fn fetch_batch(
+            &self,
+            _source_node: NodeId,
+            _shard_id: ShardId,
+            last_key: Option<&[u8]>,
+            _batch_size: usize,
+        ) -> Result<TransferBatch> {
+            if last_key.is_some() {
+                return Err(Error::Internal("source is gone".to_string()));
+            }
+            let entry = TransferEntry::new(b"key".to_vec(), b"value".to_vec());
+            Ok(TransferBatch::new(Uuid::new_v4(), 0, vec![entry], false))
+        }
+
+        async fn apply_batch(&self, _shard_id: ShardId, _batch: TransferBatch) -> Result<()> {
+            Ok(())
+        }
+
+        async fn get_shard_entry_count(&self, _node_id: NodeId, _shard: ShardId) -> Result<u64> {
+            Ok(2)
+        }
+
+        async fn get_shard_size(&self, _node_id: NodeId, _shard: ShardId) -> Result<u64> {
+            Ok(20)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_partial_copy_is_not_committed() {
+        let orch = create_test_orchestrator();
+        orch.set_raft_proposer(Arc::new(NoOpRaftProposer));
+        orch.set_data_transporter(Arc::new(FailingSourceTransporter));
+
+        let movement = ShardMovement::new(0, 1, 2, MovementType::AddReplica);
+        orch.start_migration(movement.clone(), None).await.unwrap();
+        assert!(orch.execute_migration(0).await.is_err());
+
+        // Everything is released, so that the shard can be migrated again
+        assert!(!orch.is_orchestrating(0));
+        assert!(!orch.coordinator.is_migrating(0));
+        let metrics = orch.metrics().snapshot();
+        assert_eq!((metrics.active, metrics.failed), (0, 1));
+        orch.set_data_transporter(Arc::new(NoOpDataTransporter));
+        orch.start_migration(movement, None).await.unwrap();
+        orch.execute_migration(0).await.unwrap();
+    }
+
+    /// Transporter with endless data and a target that refuses it.
+    #[derive(Debug)]
+    struct FailingTargetTransporter;
+
+    #[async_trait::async_trait]
+    impl DataTransporter for FailingTargetTransporter {
+        async fn fetch_batch(
+            &self,
+            _source_node: NodeId,
+            _shard_id: ShardId,
+            _last_key: Option<&[u8]>,
+            _batch_size: usize,
+        ) -> Result<TransferBatch> {
+            let entry = TransferEntry::new(b"key".to_vec(), b"value".to_vec());
+            Ok(TransferBatch::new(Uuid::new_v4(), 0, vec![entry], false))
+        }
+
+        async fn apply_batch(&self, _shard_id: ShardId, _batch: TransferBatch) -> Result<()> {
+            // Let the reader fill the channel first
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Err(Error::Internal("target is gone".to_string()))
+        }
+
+        async fn get_shard_entry_count(&self, _node_id: NodeId, _shard: ShardId) -> Result<u64> {
+            Ok(2)
+        }
+
+        async fn get_shard_size(&self, _node_id: NodeId, _shard: ShardId) -> Result<u64> {
+            Ok(20)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_failing_target_stops_the_reader() {
+        let orch = create_test_orchestrator();
+        orch.set_raft_proposer(Arc::new(NoOpRaftProposer));
+        orch.set_data_transporter(Arc::new(FailingTargetTransporter));
+        let movement = ShardMovement::new(0, 1, 2, MovementType::AddReplica);
+        orch.start_migration(movement, None).await.unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(5), orch.execute_migration(0))
+            .await
+            .expect("the reader should not wait for the writer any more");
+        assert!(result.is_err());
+        assert!(!orch.is_orchestrating(0));
     }
 }

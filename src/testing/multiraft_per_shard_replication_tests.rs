@@ -13,10 +13,15 @@ mod tests {
     use crate::config::{
         CacheConfig, MemberlistConfig, MultiRaftCacheConfig, PeerManagementConfig, RaftConfig,
     };
+    use crate::testing::allocate_ports;
     use std::collections::HashMap;
     use std::net::SocketAddr;
     use std::sync::Arc;
     use std::time::Duration;
+
+    fn local_addr(port: u16) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], port))
+    }
 
     #[derive(Clone)]
     struct NodeConfig {
@@ -26,32 +31,23 @@ mod tests {
     }
 
     /// Create a 3-node cluster with per-shard Raft enabled
-    async fn create_per_shard_cluster(
-        base_raft_port: u16,
-        base_memberlist_port: u16,
-        num_shards: u32,
-    ) -> Vec<Arc<DistributedCache>> {
+    async fn create_per_shard_cluster(num_shards: u32) -> Vec<Arc<DistributedCache>> {
+        let ports = allocate_ports(6);
         let nodes = vec![
             NodeConfig {
                 node_id: 1,
-                raft_addr: format!("127.0.0.1:{}", base_raft_port).parse().unwrap(),
-                memberlist_addr: format!("127.0.0.1:{}", base_memberlist_port)
-                    .parse()
-                    .unwrap(),
+                raft_addr: local_addr(ports[0]),
+                memberlist_addr: local_addr(ports[3]),
             },
             NodeConfig {
                 node_id: 2,
-                raft_addr: format!("127.0.0.1:{}", base_raft_port + 1).parse().unwrap(),
-                memberlist_addr: format!("127.0.0.1:{}", base_memberlist_port + 1)
-                    .parse()
-                    .unwrap(),
+                raft_addr: local_addr(ports[1]),
+                memberlist_addr: local_addr(ports[4]),
             },
             NodeConfig {
                 node_id: 3,
-                raft_addr: format!("127.0.0.1:{}", base_raft_port + 2).parse().unwrap(),
-                memberlist_addr: format!("127.0.0.1:{}", base_memberlist_port + 2)
-                    .parse()
-                    .unwrap(),
+                raft_addr: local_addr(ports[2]),
+                memberlist_addr: local_addr(ports[5]),
             },
         ];
 
@@ -89,7 +85,7 @@ mod tests {
                 seed_addrs: memberlist_seeds,
                 node_name: Some(format!(
                     "per-shard-test-{}-{}",
-                    base_raft_port, node_config.node_id
+                    ports[0], node_config.node_id
                 )),
                 peer_management: PeerManagementConfig {
                     auto_add_peers: true,
@@ -169,7 +165,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn tc_psr1_per_shard_replication_basic() {
         let num_shards = 4u32;
-        let caches = create_per_shard_cluster(21001, 22001, num_shards).await;
+        let caches = create_per_shard_cluster(num_shards).await;
 
         // Wait for cluster to be ready (handles shard leader elections internally)
         let cluster_ready = wait_for_cluster_ready(&caches, Duration::from_secs(30)).await;
@@ -290,7 +286,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn tc_psr2_per_shard_entry_counts_consistency() {
         let num_shards = 4u32;
-        let caches = create_per_shard_cluster(21011, 22011, num_shards).await;
+        let caches = create_per_shard_cluster(num_shards).await;
 
         // Wait for cluster to be ready (handles leader elections)
         let cluster_ready = wait_for_cluster_ready(&caches, Duration::from_secs(30)).await;
@@ -436,7 +432,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn tc_psr3_write_via_follower_per_shard_forwarding() {
         let num_shards = 4u32;
-        let caches = create_per_shard_cluster(21021, 22021, num_shards).await;
+        let caches = create_per_shard_cluster(num_shards).await;
 
         // Wait for cluster to be ready (handles leader elections)
         let cluster_ready = wait_for_cluster_ready(&caches, Duration::from_secs(30)).await;
@@ -563,7 +559,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn tc_psr4_shard_leader_consistency() {
         let num_shards = 4u32;
-        let caches = create_per_shard_cluster(21031, 22031, num_shards).await;
+        let caches = create_per_shard_cluster(num_shards).await;
 
         // Wait for cluster to be ready (handles shard leader elections)
         let cluster_ready = wait_for_cluster_ready(&caches, Duration::from_secs(30)).await;

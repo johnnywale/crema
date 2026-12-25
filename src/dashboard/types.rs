@@ -385,3 +385,221 @@ pub struct ClusterShardsComparisonResponse {
     /// Summary of the comparison.
     pub summary: String,
 }
+
+// ============================================================================
+// Diagnostics Types
+// ============================================================================
+
+/// How serious an issue is. The levels match `consensus::HealthStatus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    /// Worth knowing, no action needed.
+    Info,
+    /// Minor problem.
+    Warning,
+    /// Significant problem, the node still works.
+    Degraded,
+    /// Data is unavailable or can not be written.
+    Critical,
+}
+
+/// A problem found on a node.
+#[derive(Debug, Clone, Serialize)]
+pub struct Issue {
+    pub severity: Severity,
+    /// Part of the system: node, raft, cluster, shard, slots, migration or operations.
+    pub category: String,
+    /// What is affected, for example `shard 3`.
+    pub subject: String,
+    /// Short description. Stays the same while the issue lasts.
+    pub title: String,
+    /// Explanation with current values.
+    pub detail: String,
+    /// Whether this counts events since the start of the node, so that it stays
+    /// after the cause is gone. Does not affect the status of the node.
+    pub cumulative: bool,
+}
+
+/// Address of the dashboard of another node.
+#[derive(Debug, Clone, Serialize)]
+pub struct PeerDashboard {
+    pub node_id: NodeId,
+    pub url: String,
+}
+
+/// Statistics of the connections to all peers since the start of the node.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct TransportDiagnostics {
+    pub healthy: bool,
+    pub messages_sent: u64,
+    pub messages_failed: u64,
+    pub messages_dropped_queue_full: u64,
+    pub active_connections: usize,
+    pub connections_created: u64,
+    pub connections_failed: u64,
+    pub connection_retries: u64,
+    pub reconnect_attempts: u64,
+    pub pending_retries: usize,
+    pub average_send_latency_us: u64,
+}
+
+/// State of a node and its main Raft group.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct NodeDiagnostics {
+    pub ready: bool,
+    pub is_leader: bool,
+    pub leader_id: Option<NodeId>,
+    pub term: u64,
+    pub commit_index: u64,
+    pub applied_index: u64,
+    pub voters: Vec<NodeId>,
+    pub learners: Vec<NodeId>,
+    pub pending_proposals: usize,
+    pub accepting_proposals: bool,
+    /// Whether writes are rejected because the outcome of a proposal is unknown.
+    pub fenced: bool,
+    pub multiraft_enabled: bool,
+    pub per_shard_raft_enabled: bool,
+    pub coordinator_state: Option<String>,
+    pub discovery_enabled: bool,
+    pub slot_routing_enabled: bool,
+    pub slot_epoch: u64,
+    pub total_slots: usize,
+    pub entry_count: u64,
+    pub size_bytes: u64,
+    pub leader_shards: usize,
+    pub pending_forwards: usize,
+    pub put_failures: u64,
+    pub forward_failures: u64,
+    pub forward_timeouts: u64,
+    pub epoch_conflicts: u64,
+    pub transport: TransportDiagnostics,
+}
+
+/// Another node as seen by this node.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PeerDiagnostics {
+    pub node_id: NodeId,
+    pub addr: Option<String>,
+    pub is_voter: bool,
+    /// Whether cluster discovery knows the node.
+    pub discovered: bool,
+    /// Whether cluster discovery considers the node alive.
+    pub healthy: bool,
+    /// Whether messages to the node are held back after backpressure.
+    pub backpressure: bool,
+    /// Last log index of the main Raft group known to be on the node. Only the
+    /// leader knows it.
+    pub matched_index: Option<u64>,
+}
+
+/// Replication progress of a shard on another node.
+#[derive(Debug, Clone, Serialize)]
+pub struct ReplicaProgress {
+    pub node_id: NodeId,
+    pub matched_index: u64,
+    /// Number of committed log entries the node does not have yet.
+    pub lag: u64,
+}
+
+/// State of a shard on a node.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ShardDiagnostics {
+    pub shard_id: ShardId,
+    pub state: String,
+    /// State in the slot control plane: active, draining or tombstone.
+    pub slot_state: Option<String>,
+    /// When a removed shard (tombstone) is going to be deleted.
+    pub delete_at_ms: Option<u64>,
+    pub is_leader: bool,
+    /// Leader according to the Raft group of the shard, if there is one.
+    pub leader_id: Option<NodeId>,
+    /// Leader that requests are sent to.
+    pub routed_leader_id: Option<NodeId>,
+    pub term: u64,
+    pub commit_index: u64,
+    /// Unknown if the shard has no Raft group of its own.
+    pub applied_index: Option<u64>,
+    pub voters: Vec<NodeId>,
+    /// Progress of the other nodes. Only the leader knows it.
+    pub replicas: Vec<ReplicaProgress>,
+    pub pending_proposals: usize,
+    pub fenced: bool,
+    pub entry_count: u64,
+    pub size_bytes: u64,
+    pub slot_count: usize,
+    pub incoming_slots: usize,
+    pub outgoing_slots: usize,
+}
+
+/// A slot migration that is not complete.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct MigrationDetail {
+    pub slot_id: u16,
+    pub from_shard: ShardId,
+    pub to_shard: ShardId,
+    pub phase: String,
+    pub epoch: u64,
+    pub keys_migrated: u64,
+    pub created_at_ms: u64,
+    pub last_progress_at_ms: u64,
+    /// Whether the migration has started but made no progress for too long.
+    pub stalled: bool,
+    pub error: Option<String>,
+    pub retry_count: Option<u32>,
+}
+
+/// An entry of the migration event log.
+#[derive(Debug, Clone, Serialize)]
+pub struct MigrationEventDetail {
+    pub timestamp_ms: u64,
+    pub slot_id: u16,
+    pub from_shard: ShardId,
+    pub to_shard: ShardId,
+    pub event: String,
+    pub detail: String,
+    pub phase_duration_ms: Option<u64>,
+}
+
+/// Slot migrations of a node.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct MigrationDiagnostics {
+    pub active: usize,
+    pub completed: usize,
+    pub failed: usize,
+    pub keys_migrated: u64,
+    pub by_phase: std::collections::BTreeMap<String, usize>,
+    /// Failed and stalled migrations first. Limited in length, see `unfinished_total`.
+    pub unfinished: Vec<MigrationDetail>,
+    pub unfinished_total: usize,
+    /// Most recent events, newest first.
+    pub events: Vec<MigrationEventDetail>,
+}
+
+/// Everything the dashboard knows about a node, and the problems found.
+#[derive(Debug, Serialize)]
+pub struct DiagnosticsResponse {
+    pub node_id: NodeId,
+    pub timestamp_ms: u64,
+    /// The most serious current issue, or `None` if there is no problem.
+    pub status: Option<Severity>,
+    /// Most serious first.
+    pub issues: Vec<Issue>,
+    pub node: NodeDiagnostics,
+    pub peers: Vec<PeerDiagnostics>,
+    pub shards: Vec<ShardDiagnostics>,
+    pub migrations: MigrationDiagnostics,
+    pub peer_dashboards: Vec<PeerDashboard>,
+}
+
+/// Log messages of the process.
+#[derive(Debug, Serialize)]
+pub struct LogsResponse {
+    /// Whether the application collects log messages for the dashboard.
+    pub enabled: bool,
+    /// Number of messages since the start, including those no longer kept.
+    pub total: u64,
+    /// Newest first.
+    pub entries: Vec<super::event_log::LogEntry>,
+}

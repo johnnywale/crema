@@ -1,49 +1,31 @@
+use crate::testing::allocate_port;
 use crate::{CacheConfig, DistributedCache, NodeId, RaftConfig};
 use std::collections::HashSet;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
-use tokio::net::TcpListener;
 use tokio::time::sleep;
 
-/// Allocate OS-assigned ports by briefly binding to port 0.
-/// Returns a vector of (NodeId, port) pairs.
+/// Allocate a port for each node. Returns a vector of (NodeId, port) pairs.
+///
+/// The ports come from the shared allocator, which hands out each one once and
+/// stays clear of the ports the OS picks for outgoing connections. A port that
+/// two tests share makes their clusters talk to each other.
 #[allow(dead_code)]
 pub(crate) async fn allocate_os_ports(node_ids: &[NodeId]) -> Vec<(NodeId, u16)> {
-    let mut results = Vec::with_capacity(node_ids.len());
-    for &node_id in node_ids {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener); // Release the port immediately
-        results.push((node_id, port));
-    }
-    results
+    node_ids.iter().map(|&id| (id, allocate_port())).collect()
 }
 
-/// Allocate OS-assigned ports for both raft (TCP) and memberlist (UDP).
+/// Allocate ports for both raft (TCP) and memberlist (TCP and UDP).
 /// Returns a vector of (NodeId, raft_port, memberlist_port) tuples.
-///
-/// On Windows, TCP and UDP ports are in separate namespaces, and certain
-/// port ranges may be excluded. This function allocates both ports from
-/// the OS to ensure they are available.
 pub(crate) async fn allocate_os_ports_with_memberlist(
     node_ids: &[NodeId],
 ) -> Vec<(NodeId, u16, u16)> {
-    let mut results = Vec::with_capacity(node_ids.len());
-    for &node_id in node_ids {
-        // Allocate raft port (TCP)
-        let raft_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let raft_port = raft_listener.local_addr().unwrap().port();
-        drop(raft_listener);
-
-        // Allocate memberlist port (UDP) - memberlist uses UDP for gossip
-        let memberlist_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let memberlist_port = memberlist_socket.local_addr().unwrap().port();
-        drop(memberlist_socket);
-
-        results.push((node_id, raft_port, memberlist_port));
-    }
-    results
+    node_ids
+        .iter()
+        .map(|&id| (id, allocate_port(), allocate_port()))
+        .collect()
 }
+
 #[allow(dead_code)]
 pub async fn wait_for_result<F, Fut, T, P>(
     mut action: F,

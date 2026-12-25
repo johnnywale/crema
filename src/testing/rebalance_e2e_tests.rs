@@ -27,12 +27,12 @@ mod tests {
         NoOpShardRaftController, RaftChangeType, RaftMembershipChange, RaftMigrationConfig,
         RaftMigrationCoordinator, RaftMigrationPhase,
     };
+    use crate::testing::utils::allocate_os_ports_with_memberlist;
     use crate::RaftConfig;
     use bytes::Bytes;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
-    use tokio::net::TcpListener;
     use tokio::time::sleep;
     use tracing::info;
 
@@ -48,7 +48,7 @@ mod tests {
         /// Active nodes in the cluster.
         nodes: Vec<DistributedCache>,
         /// Port configurations for all nodes (including future ones).
-        port_configs: Vec<(u64, u16)>,
+        port_configs: Vec<(u64, u16, u16)>,
         /// Next node ID to assign.
         next_node_id: u64,
         /// Raft migration coordinator for testing.
@@ -60,14 +60,17 @@ mod tests {
         async fn new(initial_count: usize) -> Self {
             // Pre-allocate ports for initial nodes plus some extra for scaling
             let node_ids: Vec<u64> = (1..=(initial_count + 5) as u64).collect();
-            let port_configs = allocate_ports(&node_ids).await;
+            let port_configs = allocate_os_ports_with_memberlist(&node_ids).await;
 
             let mut nodes = Vec::new();
 
             // Start initial nodes
             for i in 0..initial_count {
                 let node_id = (i + 1) as u64;
-                let config = Self::create_node_config(node_id, &port_configs, nodes.len());
+                // All initial nodes must start with the same voters. Otherwise the
+                // first one elects itself alone and loses its writes to the leader
+                // the others elect later.
+                let config = Self::create_node_config(node_id, &port_configs, initial_count);
 
                 // Small delay between node starts to avoid port conflicts
                 if i > 0 {
@@ -98,8 +101,8 @@ mod tests {
                 Arc::new(move |node_id| {
                     port_configs_clone
                         .iter()
-                        .find(|(id, _)| *id == node_id)
-                        .map(|(_, port)| format!("127.0.0.1:{}", port).parse().unwrap())
+                        .find(|(id, _, _)| *id == node_id)
+                        .map(|(_, port, _)| format!("127.0.0.1:{}", port).parse().unwrap())
                 });
             migration_coordinator.set_node_address_resolver(address_resolver);
 
@@ -115,13 +118,12 @@ mod tests {
         /// Uses fast test settings for quicker test execution.
         fn create_node_config(
             node_id: u64,
-            port_configs: &[(u64, u16)],
+            port_configs: &[(u64, u16, u16)],
             existing_count: usize,
         ) -> CacheConfig {
-            let my_port = port_configs
+            let (_, my_port, memberlist_port) = *port_configs
                 .iter()
-                .find(|(id, _)| *id == node_id)
-                .map(|(_, port)| *port)
+                .find(|(id, _, _)| *id == node_id)
                 .expect("node_id must exist in port_configs");
 
             let raft_addr = format!("127.0.0.1:{}", my_port).parse().unwrap();
@@ -134,8 +136,8 @@ mod tests {
                 // Join via existing nodes
                 port_configs
                     .iter()
-                    .filter(|(id, _)| *id != node_id && (*id as usize) <= existing_count)
-                    .map(|(id, port)| {
+                    .filter(|(id, _, _)| *id != node_id && (*id as usize) <= existing_count)
+                    .map(|(id, port, _)| {
                         let addr = format!("127.0.0.1:{}", port).parse().unwrap();
                         (*id, addr)
                     })
@@ -159,7 +161,7 @@ mod tests {
             // Create memberlist config
             let memberlist_config = MemberlistConfig {
                 enabled: true,
-                bind_addr: None,
+                bind_addr: Some(format!("127.0.0.1:{}", memberlist_port).parse().unwrap()),
                 advertise_addr: None,
                 seed_addrs: vec![],
                 node_name: Some(format!("rebalance-node-{}", node_id)),
@@ -242,18 +244,6 @@ mod tests {
                 node.shutdown_with_timeout(Duration::from_millis(500)).await;
             }
         }
-    }
-
-    /// Allocate ports for nodes.
-    async fn allocate_ports(node_ids: &[u64]) -> Vec<(u64, u16)> {
-        let mut results = Vec::with_capacity(node_ids.len());
-        for &node_id in node_ids {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            drop(listener);
-            results.push((node_id, port));
-        }
-        results
     }
 
     /// Generate deterministic test data.

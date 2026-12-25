@@ -33,6 +33,7 @@ A strongly consistent distributed cache built on Raft consensus and Moka local c
 - **Prometheus-style metrics** (counters, gauges, histograms)
 - **Detailed shard statistics** (entries, ops/sec, leadership)
 - **Migration progress tracking**
+- **Web dashboard** (feature `dashboard`) with the issues, state and logs of all nodes: `cargo run --example dashboard-demo --features dashboard`
 
 ### Testing
 - **Chaos testing framework** for resilience testing

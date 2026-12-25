@@ -2,6 +2,7 @@
 
 pub mod cache;
 pub mod cluster;
+pub mod diagnostics;
 pub mod metrics;
 pub mod multiraft;
 

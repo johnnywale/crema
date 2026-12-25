@@ -13,10 +13,10 @@
 
 use crate::cache::storage::CacheStorage;
 use crate::config::{ShardRaftConfig, ShardReadMode};
-use crate::consensus::state_machine::CacheStateMachine;
+use crate::consensus::state_machine::{CacheStateMachine, SnapshotExtension};
 use crate::consensus::RaftNode;
 use crate::error::{Error, RaftError, Result};
-use crate::types::{CacheCommand, NodeId, ProposalResult};
+use crate::types::{CacheCommand, NodeId, ProposalResult, SlotHandover};
 use parking_lot::RwLock;
 use raft::prelude::Message as RaftMessage;
 use serde::{Deserialize, Serialize};
@@ -25,11 +25,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio::time::MissedTickBehavior;
 
 use super::migration_state_machine::MigrationStateMachine;
 use super::shard::ShardId;
 use super::shard_transport::{ShardRaftTransport, ShardTransportMultiplexer};
-use super::slot_migration::MigrationRaftCommand;
+use super::slot_migration::{MigrationRaftCommand, SlotMigrationRecord};
 
 // ==================== Command Tagging Constants ====================
 
@@ -38,6 +39,28 @@ const CACHE_COMMAND_TAG: u8 = 0x01;
 
 /// Tag byte for migration commands.
 const MIGRATION_COMMAND_TAG: u8 = 0x02;
+
+// ==================== Log Compaction Constants ====================
+
+/// Log length at which a shard takes a snapshot and compacts its log.
+///
+/// Shard logs are kept in memory, so they must not grow with every write.
+const COMPACTION_LOG_ENTRIES: usize = 10_000;
+
+/// Entries to keep in the log for followers that are only a little behind.
+const COMPACTION_KEEP_ENTRIES: u64 = 1_000;
+
+/// Migration state carried in a shard's Raft snapshots.
+#[derive(Default, Serialize, Deserialize)]
+struct MigrationSnapshot {
+    records: Vec<SlotMigrationRecord>,
+    /// Keys the shard still holds only because a migration copied them.
+    imported_keys: Vec<Vec<u8>>,
+    /// Keys the shard already held when it got their slot back.
+    leftover_keys: Vec<Vec<u8>>,
+    /// Slots the shard has released or acquired again.
+    handovers: Vec<(SlotHandover, bool)>,
+}
 
 // ==================== ShardRaftCommand ====================
 
@@ -237,6 +260,73 @@ impl ShardRaftNode {
             }
         }));
 
+        // Snapshots replace the compacted log, so they must also carry the
+        // migration state that was built from it
+        let saved_sm = migration_state_machine.clone();
+        let saved_storage = storage.clone();
+        let restored_sm = migration_state_machine.clone();
+        let restored_storage = storage.clone();
+        state_machine.set_snapshot_extension(SnapshotExtension {
+            save: Box::new(move || {
+                let records = saved_sm.snapshot();
+                let handovers = saved_storage.handovers();
+                if records.is_empty() && handovers.is_empty() {
+                    return Vec::new();
+                }
+                // Imports are only revoked while a migration is in progress
+                let is_migrating = records.iter().any(|r| r.phase.is_in_progress());
+                let imported_keys = if is_migrating {
+                    saved_storage.imported_keys()
+                } else {
+                    Vec::new()
+                };
+                let state = MigrationSnapshot {
+                    records,
+                    imported_keys: imported_keys.iter().map(|key| key.to_vec()).collect(),
+                    leftover_keys: if handovers.is_empty() {
+                        Vec::new()
+                    } else {
+                        let keys = saved_storage.leftover_keys();
+                        keys.iter().map(|key| key.to_vec()).collect()
+                    },
+                    handovers,
+                };
+                bincode::serialize(&state).unwrap_or_else(|e| {
+                    tracing::error!(shard_id, error = %e, "Failed to serialize migration state");
+                    Vec::new()
+                })
+            }),
+            restore: Box::new(move |index, term, data| {
+                let state = if data.is_empty() {
+                    MigrationSnapshot::default()
+                } else {
+                    match bincode::deserialize::<MigrationSnapshot>(data) {
+                        Ok(state) => state,
+                        Err(e) => {
+                            tracing::error!(
+                                shard_id,
+                                index,
+                                error = %e,
+                                "Failed to deserialize migration state from snapshot"
+                            );
+                            return Box::pin(async {});
+                        }
+                    }
+                };
+                restored_sm.restore(state.records, index, term);
+                restored_storage.restore_handovers(state.handovers);
+                let storage = restored_storage.clone();
+                Box::pin(async move {
+                    for key in state.imported_keys {
+                        storage.mark_imported(key.into()).await;
+                    }
+                    for key in state.leftover_keys {
+                        storage.mark_leftover(key.into()).await;
+                    }
+                })
+            }),
+        });
+
         // Create shard-aware transport adapter
         // This ensures Raft messages are tagged with the shard_id so they
         // are routed to the correct per-shard RaftNode on the receiving end.
@@ -418,6 +508,18 @@ impl ShardRaftNode {
         self.raft_node.propose_raw(data).await
     }
 
+    /// Propose the progress of a migration that this node has claimed.
+    ///
+    /// Unlike `propose_migration` this also works if another node leads the shard by
+    /// now. The command may be proposed again if the outcome is unknown.
+    pub async fn propose_migration_progress(
+        &self,
+        command: MigrationRaftCommand,
+    ) -> Result<ProposalResult> {
+        let data = ShardRaftCommand::Migration(command).to_bytes()?;
+        self.raft_node.propose_raw_on_any_member(data).await
+    }
+
     /// Step a Raft message into this shard's RaftNode.
     pub fn step(&self, msg: RaftMessage) -> Result<()> {
         self.raft_node.step(msg)
@@ -433,6 +535,17 @@ impl ShardRaftNode {
         // Process the underlying RaftNode's ready state
         self.raft_node.process_ready().await;
 
+        // Not in the tick loop, which would stop sending heartbeats for all shards
+        if self.raft_node.begin_log_compaction(COMPACTION_LOG_ENTRIES) {
+            let shard_id = self.shard_id;
+            let raft_node = self.raft_node.clone();
+            tokio::spawn(async move {
+                if let Err(e) = raft_node.compact_log(COMPACTION_KEEP_ENTRIES).await {
+                    tracing::warn!(shard_id, error = %e, "Failed to compact shard Raft log");
+                }
+            });
+        }
+
         // Send any outgoing messages via the shard transport
         // Note: The RaftNode's transport already handles message sending,
         // but we need to wrap them with shard_id for proper routing.
@@ -445,6 +558,9 @@ impl ShardRaftNode {
     pub async fn run(self: Arc<Self>, mut shutdown_rx: mpsc::Receiver<()>) {
         let tick_interval = Duration::from_millis(self.config.tick_interval_ms);
         let mut interval = tokio::time::interval(tick_interval);
+        // Do not make up for ticks missed during a long step. This node would start an
+        // election at once although the leader's heartbeats have arrived.
+        interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         self.running.store(true, Ordering::Relaxed);
 
@@ -469,6 +585,9 @@ impl ShardRaftNode {
             tokio::select! {
                 _ = interval.tick() => {
                     self.tick();
+                    self.process_ready().await;
+                }
+                _ = self.raft_node.ready_requested() => {
                     self.process_ready().await;
                 }
                 msg = async {
@@ -718,6 +837,7 @@ mod tests {
         let cmd = MigrationRaftCommand::Claim {
             migration_id,
             leader_id: 1,
+            is_next_migration: false,
             proposed_at: 1000,
         };
         let shard_cmd = ShardRaftCommand::Migration(cmd);
@@ -791,6 +911,7 @@ mod tests {
         let migration_cmd = MigrationRaftCommand::Claim {
             migration_id,
             leader_id: 3,
+            is_next_migration: false,
             proposed_at: 2000,
         };
         let shard_cmd = ShardRaftCommand::Migration(migration_cmd);
@@ -817,5 +938,51 @@ mod tests {
                 "Raw migration bytes incorrectly parse as Clear"
             );
         }
+    }
+
+    /// The compacted log also held the migration commands, so a snapshot has to
+    /// carry the state they led to.
+    #[tokio::test]
+    async fn test_snapshot_contains_migration_state() {
+        async fn node(id: NodeId) -> Arc<ShardRaftNode> {
+            let storage = Arc::new(CacheStorage::new(&crate::config::CacheConfig::default()));
+            ShardRaftNodeBuilder::new(0, id)
+                .with_storage(storage)
+                .with_transport(Arc::new(ShardTransportMultiplexer::with_router(
+                    id,
+                    Arc::new(crate::network::NodeMessageRouter::new(
+                        id,
+                        Default::default(),
+                    )),
+                )))
+                .build()
+                .await
+                .unwrap()
+        }
+        let source = node(1).await;
+        source.migration_state_machine.register_migration(42, 3, 0);
+        let handover = SlotHandover {
+            slot_id: 0,
+            total_slots: 1,
+            epoch: 9,
+        };
+        source.storage.record_handover(handover, true).await;
+        source.storage.insert("leftover".into(), "v".into()).await;
+        source.storage.mark_leftover("leftover".into()).await;
+        let extra = source.raft_node.state_machine().save_snapshot_extension();
+
+        let target = node(2).await;
+        target.storage.insert("leftover".into(), "v".into()).await;
+        target.migration_state_machine.register_migration(7, 1, 0);
+        target
+            .raft_node
+            .state_machine()
+            .restore_snapshot_extension(5, 1, &extra)
+            .await;
+        assert_eq!(target.storage.slot_released_at(b"any"), Some(9));
+        assert_eq!(target.storage.leftover_keys(), ["leftover"]);
+        let records = target.migration_state_machine.all_migrations();
+        assert_eq!(records.len(), 1);
+        assert_eq!((records[0].slot_id, records[0].from_shard), (42, 3));
     }
 }

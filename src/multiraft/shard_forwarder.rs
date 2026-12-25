@@ -6,7 +6,9 @@
 use crate::consensus::transport::RaftMessageSender;
 use crate::error::{Error, Result};
 use crate::metrics::facade::{counter_inc, gauge_set, histogram_record};
-use crate::network::rpc::{Message, ShardForwardResponse, ShardForwardedCommand, ShardId};
+use crate::network::rpc::{
+    first_request_id, Message, ShardForwardResponse, ShardForwardedCommand, ShardId,
+};
 use crate::types::{CacheCommand, NodeId};
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -90,6 +92,11 @@ pub struct ForwardResult {
     pub value: Option<Bytes>,
     /// Error message if failed.
     pub error: Option<String>,
+    /// Set if the shard has given the key's slot to another shard, to the topology
+    /// epoch of that move.
+    pub slot_moved: Option<u64>,
+    /// See `StoredRead::is_leftover`.
+    pub is_leftover: bool,
 }
 
 /// A pooled TCP connection with metadata.
@@ -201,7 +208,7 @@ impl ShardForwarder {
             config,
             node_addresses: Arc::new(RwLock::new(HashMap::new())),
             pending_forwards: Arc::new(DashMap::new()),
-            next_request_id: AtomicU64::new(1),
+            next_request_id: AtomicU64::new(first_request_id()),
             transport: RwLock::new(None),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             connection_pools: Arc::new(Mutex::new(HashMap::new())),
@@ -373,6 +380,8 @@ impl ShardForwarder {
                 success: response.success,
                 value: response.value.clone().map(Bytes::from),
                 error: response.error.clone(),
+                slot_moved: response.slot_moved,
+                is_leftover: response.is_leftover,
             };
             if tx.send(result).is_err() {
                 tracing::debug!(
@@ -497,30 +506,24 @@ impl ShardForwarder {
         Ok(())
     }
 
-    /// Get a connection from the pool or create a new one.
-    async fn get_pooled_connection(&self, addr: SocketAddr) -> Result<TcpStream> {
-        // First, try to get a pooled connection
-        let pooled = {
-            let mut pools = self.connection_pools.lock();
-            pools.get_mut(&addr).and_then(|pool| pool.get())
-        };
+    /// Get an idle connection from the pool.
+    fn get_pooled_connection(&self, addr: SocketAddr) -> Option<TcpStream> {
+        let mut pools = self.connection_pools.lock();
+        pools.get_mut(&addr).and_then(|pool| pool.get())
+    }
 
-        if let Some(stream) = pooled {
-            tracing::trace!(addr = %addr, "Reusing pooled connection");
-            counter_inc!("crema_connection_pool_hits_total", "node_id" => self.node_id.to_string());
-            return Ok(stream);
-        }
-
-        // No pooled connection available, create a new one
-        tracing::trace!(addr = %addr, "Creating new connection");
-        counter_inc!("crema_connection_pool_misses_total", "node_id" => self.node_id.to_string());
-
-        TcpStream::connect(addr).await.map_err(|e| {
-            Error::Network(crate::error::NetworkError::ConnectionFailed {
-                addr: addr.to_string(),
-                reason: e.to_string(),
+    /// Open a new connection.
+    async fn connect(&self, addr: SocketAddr) -> Result<TcpStream> {
+        // An unreachable host may take minutes to give up on its own
+        tokio::time::timeout(self.config.timeout, TcpStream::connect(addr))
+            .await
+            .map_err(|_| Error::Timeout)?
+            .map_err(|e| {
+                Error::Network(crate::error::NetworkError::ConnectionFailed {
+                    addr: addr.to_string(),
+                    reason: e.to_string(),
+                })
             })
-        })
     }
 
     /// Return a connection to the pool for reuse.
@@ -561,35 +564,44 @@ impl ShardForwarder {
         target_addr: SocketAddr,
         msg: Message,
     ) -> Result<Message> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        // Get a connection from pool or create new
-        let mut stream = self.get_pooled_connection(target_addr).await?;
-
-        // Serialize and send the message
         let framed = crate::network::rpc::frame_message(&msg).map_err(|e| {
             Error::Network(crate::error::NetworkError::Serialization(e.to_string()))
         })?;
 
-        // Send with error handling - don't return connection on error
-        if let Err(e) = stream.write_all(&framed).await {
-            // Connection is broken, don't return to pool
-            return Err(Error::Network(crate::error::NetworkError::SendFailed(
-                e.to_string(),
-            )));
+        if let Some(stream) = self.get_pooled_connection(target_addr) {
+            tracing::trace!(addr = %target_addr, "Reusing pooled connection");
+            counter_inc!("crema_connection_pool_hits_total", "node_id" => self.node_id.to_string());
+            match self.exchange(stream, target_addr, &framed).await {
+                // The other node may have closed the idle connection, for example by
+                // restarting
+                Err(Error::Network(e)) => {
+                    tracing::debug!(target_node, error = %e, "Pooled connection is broken");
+                }
+                result => return result,
+            }
         }
 
-        // Read response with timeout
-        let timeout_duration = self.config.timeout;
-        let result = tokio::time::timeout(timeout_duration, async {
-            // Read length prefix
-            let mut len_buf = [0u8; 4];
-            stream.read_exact(&mut len_buf).await?;
-            let len = u32::from_be_bytes(len_buf) as usize;
+        tracing::trace!(addr = %target_addr, "Creating new connection");
+        counter_inc!("crema_connection_pool_misses_total", "node_id" => self.node_id.to_string());
+        let stream = self.connect(target_addr).await?;
+        self.exchange(stream, target_addr, &framed).await
+    }
 
-            // Read message body
-            let mut buf = vec![0u8; len];
-            stream.read_exact(&mut buf).await?;
+    /// Send a request over a connection and wait for the response.
+    ///
+    /// The connection goes back to the pool unless there was an error.
+    async fn exchange(
+        &self,
+        mut stream: TcpStream,
+        addr: SocketAddr,
+        framed: &[u8],
+    ) -> Result<Message> {
+        use tokio::io::AsyncWriteExt;
+
+        let result = tokio::time::timeout(self.config.timeout, async {
+            stream.write_all(framed).await?;
+
+            let buf = crate::network::framing::read_message(&mut stream).await?;
 
             // Deserialize
             crate::network::rpc::decode_message(&buf)
@@ -599,27 +611,13 @@ impl ShardForwarder {
 
         match result {
             Ok(Ok(response)) => {
-                // Success - return connection to pool for reuse
-                self.return_connection_to_pool(target_addr, stream);
-
-                tracing::debug!(
-                    node_id = self.node_id,
-                    target_node,
-                    "Received response to raw message"
-                );
-
+                self.return_connection_to_pool(addr, stream);
                 Ok(response)
             }
-            Ok(Err(e)) => {
-                // IO error - connection may be broken, don't return to pool
-                Err(Error::Network(crate::error::NetworkError::ReceiveFailed(
-                    e.to_string(),
-                )))
-            }
-            Err(_) => {
-                // Timeout - connection may be in bad state, don't return to pool
-                Err(Error::Timeout)
-            }
+            Ok(Err(e)) => Err(Error::Network(crate::error::NetworkError::ReceiveFailed(
+                e.to_string(),
+            ))),
+            Err(_) => Err(Error::Timeout),
         }
     }
 }
@@ -676,5 +674,62 @@ mod tests {
 
         forwarder.unregister_node(2);
         assert_eq!(forwarder.get_node_address(2), None);
+    }
+
+    /// Other nodes keep their responses while this one restarts.
+    #[test]
+    fn test_request_ids_are_not_used_again_after_a_restart() {
+        let first_id = || {
+            let forwarder = ShardForwarder::with_defaults(1);
+            forwarder.next_request_id.load(Ordering::SeqCst)
+        };
+        assert_ne!(first_id(), first_id());
+    }
+
+    /// Answers `count` pings on each connection and then closes it.
+    async fn answer_pings(listener: tokio::net::TcpListener, count: usize) {
+        use crate::network::rpc::{frame_message, PongResponse};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            for _ in 0..count {
+                let len = stream.read_u32().await.unwrap();
+                let mut request = vec![0; len as usize];
+                stream.read_exact(&mut request).await.unwrap();
+                let pong = Message::Pong(PongResponse {
+                    node_id: 2,
+                    raft_addr: String::new(),
+                    leader_id: None,
+                });
+                stream
+                    .write_all(&frame_message(&pong).unwrap())
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_request_survives_a_closed_pooled_connection() {
+        use crate::network::rpc::PingRequest;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(answer_pings(listener, 1));
+
+        let forwarder = ShardForwarder::with_defaults(1);
+        for _ in 0..3 {
+            let ping = Message::Ping(PingRequest {
+                node_id: 1,
+                raft_addr: String::new(),
+            });
+            let response = forwarder
+                .send_raw_message_with_response(2, addr, ping)
+                .await;
+            assert!(matches!(response, Ok(Message::Pong(_))), "{:?}", response);
+            // Let the close arrive
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }

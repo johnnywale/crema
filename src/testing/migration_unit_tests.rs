@@ -250,7 +250,12 @@ mod tests {
                 .await
         }
 
-        async fn delete_slot_data(&self, shard_id: ShardId, slot_id: SlotId) -> Result<()> {
+        async fn delete_slot_data(
+            &self,
+            shard_id: ShardId,
+            slot_id: SlotId,
+            _epoch: u64,
+        ) -> Result<()> {
             let mut data = self.data.write();
             if let Some(shard_data) = data.get_mut(&shard_id) {
                 shard_data.remove(&slot_id);
@@ -1102,6 +1107,7 @@ mod tests {
         let claim = MigrationRaftCommand::Claim {
             migration_id: MigrationId::new(0, 1),
             leader_id: 1,
+            is_next_migration: false,
             proposed_at: 1000,
         };
         assert_eq!(claim.name(), "Claim");
@@ -1134,6 +1140,7 @@ mod tests {
         let claim = MigrationRaftCommand::Claim {
             migration_id: id.clone(),
             leader_id: 1,
+            is_next_migration: false,
             proposed_at: 1000,
         };
         assert_eq!(claim.migration_id().slot_id, 42);
@@ -1227,6 +1234,7 @@ mod tests {
         let claim_cmd = MigrationRaftCommand::Claim {
             migration_id: MigrationId::new(42, 1),
             leader_id: 1,
+            is_next_migration: false,
             proposed_at: now_ms(),
         };
         state_machine.apply(1, 1, claim_cmd);
@@ -1395,6 +1403,7 @@ mod tests {
             MigrationRaftCommand::Claim {
                 migration_id: migration_id.clone(),
                 leader_id: 1,
+                is_next_migration: false,
                 proposed_at: base_time,
             },
         );

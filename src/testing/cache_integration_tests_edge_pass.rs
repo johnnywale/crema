@@ -304,7 +304,8 @@ pub(crate) mod multi_node_tests {
         // Wait for new leader election with polling
         let new_leader_elected = utils::wait_for(
             || remaining_caches.iter().any(|c| c.is_leader()),
-            Duration::from_secs(10),
+            // Election timeouts are up to 8 seconds here, and votes can split
+            Duration::from_secs(30),
             Duration::from_millis(100),
         )
         .await;

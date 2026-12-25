@@ -293,14 +293,22 @@ impl RocksDbStorage {
     }
 
     /// Create storage with initial voters.
+    ///
+    /// The voters only apply to a new database. An existing one keeps its
+    /// persisted conf state, which includes membership changes made since.
     pub fn new_with_conf_state(config: RocksDbStorageConfig, voters: Vec<u64>) -> Result<Self> {
         let storage = Self::new(config)?;
 
-        let conf_state = ConfState {
-            voters,
-            ..Default::default()
+        let is_new = {
+            let conf_state = storage.inner.cached_conf_state.read();
+            conf_state.voters.is_empty() && conf_state.learners.is_empty()
         };
-        storage.set_conf_state(conf_state)?;
+        if is_new {
+            storage.set_conf_state(ConfState {
+                voters,
+                ..Default::default()
+            })?;
+        }
 
         Ok(storage)
     }
@@ -590,34 +598,25 @@ impl RocksDbStorage {
             index
         );
 
-        // Update conf state (writes to DB, then cache)
+        // Everything goes into one batch, so a crash cannot leave a commit index
+        // that points past the end of the log.
+        let mut batch = WriteBatch::default();
+
+        // Update conf state
         let conf_state = snapshot.get_metadata().get_conf_state().clone();
-        self.set_conf_state(conf_state)?;
+        let conf_state_data = conf_state
+            .write_to_bytes()
+            .map_err(|e| StorageError::RocksDb(format!("Failed to serialize conf state: {}", e)))?;
+        batch.put_cf(self.cf_state(), KEY_CONF_STATE, conf_state_data);
 
         // Update hard state if needed
-        {
-            let mut hs = self.inner.cached_hard_state.write();
-            if hs.commit < index {
-                hs.commit = index;
-            }
-            if hs.term < term {
-                hs.term = term;
-            }
-            let data = hs.write_to_bytes().map_err(|e| {
-                StorageError::RocksDb(format!("Failed to serialize hard state: {}", e))
-            })?;
-            // Write to DB first
-            self.inner
-                .db
-                .put_cf_opt(
-                    self.cf_state(),
-                    KEY_HARD_STATE,
-                    &data,
-                    &self.inner.write_opts,
-                )
-                .map_err(|e| StorageError::RocksDb(e.to_string()))?;
-            // Cache is updated via the mutable reference above
-        }
+        let mut hard_state = self.inner.cached_hard_state.read().clone();
+        hard_state.commit = hard_state.commit.max(index);
+        hard_state.term = hard_state.term.max(term);
+        let hard_state_data = hard_state
+            .write_to_bytes()
+            .map_err(|e| StorageError::RocksDb(format!("Failed to serialize hard state: {}", e)))?;
+        batch.put_cf(self.cf_state(), KEY_HARD_STATE, hard_state_data);
 
         // Delete all entries (we'll rebuild from snapshot)
         let compacted_index = *self.inner.cached_compacted_index.read();
@@ -631,8 +630,9 @@ impl RocksDbStorage {
             compacted_index
         );
 
-        let mut batch = WriteBatch::default();
-        for idx in (compacted_index + 1)..=last_index {
+        // Start at the compacted index: databases written by earlier versions
+        // still hold the entry there.
+        for idx in compacted_index..=last_index {
             batch.delete_cf(self.cf_entries(), Self::index_to_key(idx));
         }
 
@@ -666,6 +666,8 @@ impl RocksDbStorage {
             .map_err(|e| StorageError::RocksDb(e.to_string()))?;
 
         // Then update caches (after successful DB write)
+        *self.inner.cached_conf_state.write() = conf_state;
+        *self.inner.cached_hard_state.write() = hard_state;
         *self.inner.cached_compacted_index.write() = index;
         *self.inner.cached_compacted_term.write() = term;
         *self.inner.cached_snapshot.write() = snapshot;
@@ -717,9 +719,10 @@ impl RocksDbStorage {
             compact_index
         );
 
-        // Delete entries before compact_index
+        // Delete entries up to and including compact_index. Its term is kept
+        // below, and a leftover entry would be mistaken for the end of the log.
         let mut batch = WriteBatch::default();
-        for idx in (compacted_index + 1)..compact_index {
+        for idx in (compacted_index + 1)..=compact_index {
             batch.delete_cf(self.cf_entries(), Self::index_to_key(idx));
         }
 
@@ -769,7 +772,7 @@ impl RocksDbStorage {
         for item in iter {
             match item {
                 Ok((key, _)) => {
-                    return Ok(Self::key_to_index(&key));
+                    return Ok(Self::key_to_index(&key).max(compacted_index));
                 }
                 Err(e) => {
                     warn!(error = %e, "Error iterating entries");
@@ -1182,5 +1185,52 @@ mod tests {
         assert_eq!(storage.compacted_index(), 7);
         assert_eq!(storage.first_index(), 8);
         assert_eq!(Storage::term(&storage, 7).unwrap(), 2);
+    }
+
+    fn test_entries(range: std::ops::RangeInclusive<u64>) -> Vec<Entry> {
+        range
+            .map(|index| Entry {
+                index,
+                term: 1,
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_reopen_keeps_conf_state() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = RocksDbStorageConfig::new(temp_dir.path().to_str().unwrap());
+        {
+            let storage =
+                RocksDbStorage::new_with_conf_state(config.clone(), vec![1, 2, 3]).unwrap();
+            // Node 4 joined later
+            storage
+                .set_conf_state(ConfState {
+                    voters: vec![1, 2, 3, 4],
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+
+        // The configured voters are only the initial ones
+        let storage = RocksDbStorage::new_with_conf_state(config, vec![1, 2, 3]).unwrap();
+        let state = storage.initial_state().unwrap();
+        assert_eq!(state.conf_state.voters, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn test_last_index_after_compaction_and_snapshot() {
+        let (storage, _temp_dir) = create_test_storage();
+        storage.append(&test_entries(1..=10)).unwrap();
+        storage.compact(5).unwrap();
+
+        let mut snapshot = Snapshot::default();
+        snapshot.mut_metadata().index = 20;
+        snapshot.mut_metadata().term = 2;
+        storage.apply_snapshot(snapshot).unwrap();
+
+        assert_eq!(storage.first_index(), 21);
+        assert_eq!(storage.last_index(), 20);
     }
 }

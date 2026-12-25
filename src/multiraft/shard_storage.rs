@@ -436,7 +436,7 @@ impl ShardStorageManager {
             || time_elapsed >= self.config.snapshot_time_interval
     }
 
-    /// Create a snapshot for a shard.
+    /// Create a snapshot of all entries in a shard's storage.
     pub async fn create_snapshot(
         &self,
         shard_id: ShardId,
@@ -444,88 +444,19 @@ impl ShardStorageManager {
         raft_index: u64,
         raft_term: u64,
     ) -> Result<ShardSnapshotInfo> {
-        let shard_dir = self.shard_snapshots_dir(shard_id);
-        tokio_fs::create_dir_all(&shard_dir)
+        // CacheStorage keeps expirations in milliseconds, snapshots in nanoseconds
+        let entries = storage
+            .collect_entries_with_expiration()
+            .into_iter()
+            .map(|(key, value, expires_at_ms)| SnapshotEntry {
+                key: key.to_vec(),
+                value: value.to_vec(),
+                expires_at_ns: expires_at_ms.map(|ms| ms.saturating_mul(1_000_000)),
+            })
+            .collect();
+
+        self.create_snapshot_with_entries(shard_id, entries, raft_index, raft_term)
             .await
-            .map_err(|e| Error::Internal(format!("Failed to create shard directory: {}", e)))?;
-
-        // Generate snapshot filename
-        let filename = format!("snapshot-{:010}-{:010}.snap", raft_index, raft_term);
-        let path = shard_dir.join(&filename);
-        let temp_path = shard_dir.join(format!("{}.tmp", filename));
-
-        info!(
-            shard_id = shard_id,
-            raft_index = raft_index,
-            raft_term = raft_term,
-            path = ?path,
-            "Creating shard snapshot"
-        );
-
-        // Create snapshot writer
-        let writer =
-            SnapshotWriter::new(&temp_path, raft_index, raft_term, self.config.compress)
-                .map_err(|e| Error::Internal(format!("Failed to create snapshot writer: {}", e)))?;
-
-        // Write entries from storage
-        // Note: We iterate through the cache's entries
-        let entry_count = storage.entry_count();
-
-        // Moka cache doesn't expose direct iteration, so we need to use
-        // the snapshot callback mechanism or maintain a separate key index.
-        // For now, we'll use a workaround that works with the existing API.
-        // In production, you'd want to implement proper iteration support.
-
-        // Finalize the snapshot (writes footer and updates header)
-        let _metadata = writer
-            .finalize()
-            .map_err(|e| Error::Internal(format!("Failed to finalize snapshot: {}", e)))?;
-
-        // Atomic rename using async I/O
-        tokio_fs::rename(&temp_path, &path)
-            .await
-            .map_err(|e| Error::Internal(format!("Failed to rename snapshot: {}", e)))?;
-
-        // Update state
-        if let Some(state) = self.shard_states.read().get(&shard_id) {
-            state.entries_since_snapshot.store(0, Ordering::Relaxed);
-            *state.last_snapshot_time.write() = Instant::now();
-            state
-                .last_snapshot_index
-                .store(raft_index, Ordering::Relaxed);
-            state.last_snapshot_term.store(raft_term, Ordering::Relaxed);
-        }
-
-        let file_size = tokio_fs::metadata(&path)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0);
-
-        let info = ShardSnapshotInfo {
-            shard_id,
-            path,
-            raft_index,
-            raft_term,
-            timestamp: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-            entry_count,
-            file_size,
-        };
-
-        // Cleanup old snapshots
-        self.cleanup_old_snapshots_async(shard_id).await?;
-
-        info!(
-            shard_id = shard_id,
-            raft_index = raft_index,
-            entry_count = entry_count,
-            file_size = file_size,
-            "Shard snapshot created"
-        );
-
-        Ok(info)
     }
 
     /// Create snapshot with explicit entries (for shards that track their keys).
@@ -648,11 +579,18 @@ impl ShardStorageManager {
     ///
     /// Note: This uses blocking I/O. Prefer `find_latest_snapshot_async()` in async contexts.
     pub fn find_latest_snapshot(&self, shard_id: ShardId) -> Result<Option<ShardSnapshotInfo>> {
+        Ok(self.list_snapshots(shard_id)?.into_iter().next())
+    }
+
+    /// List the snapshots of a shard, the latest first.
+    ///
+    /// Note: This uses blocking I/O, like `find_latest_snapshot()`.
+    pub fn list_snapshots(&self, shard_id: ShardId) -> Result<Vec<ShardSnapshotInfo>> {
         use std::fs;
         let shard_dir = self.shard_snapshots_dir(shard_id);
 
         if !shard_dir.exists() {
-            return Ok(None);
+            return Ok(Vec::new());
         }
 
         let mut snapshots: Vec<ShardSnapshotInfo> = Vec::new();
@@ -672,9 +610,8 @@ impl ShardStorageManager {
             }
         }
 
-        // Sort by raft_index descending and return the latest
         snapshots.sort_by(|a, b| b.raft_index.cmp(&a.raft_index));
-        Ok(snapshots.into_iter().next())
+        Ok(snapshots)
     }
 
     /// Read snapshot info from a file.
@@ -1142,5 +1079,29 @@ mod tests {
             .join("metadata")
             .join("shard_registry.bin")
             .exists());
+    }
+
+    #[tokio::test]
+    async fn test_snapshot_contains_storage_entries() {
+        let temp_dir = TempDir::new().unwrap();
+        let manager =
+            ShardStorageManager::new(ShardStorageConfig::new(temp_dir.path()), 1).unwrap();
+        manager.register_shard(&ShardConfig::new(0, 4));
+
+        let config = crate::config::CacheConfig::default();
+        let storage = CacheStorage::new(&config);
+        storage
+            .insert(bytes::Bytes::from("key"), bytes::Bytes::from("value"))
+            .await;
+
+        let info = manager.create_snapshot(0, &storage, 10, 2).await.unwrap();
+        assert_eq!(info.entry_count, 1);
+
+        let restored = CacheStorage::new(&config);
+        manager.load_snapshot(0, &info, &restored).await.unwrap();
+        assert_eq!(
+            restored.get(b"key").await,
+            Some(bytes::Bytes::from("value"))
+        );
     }
 }

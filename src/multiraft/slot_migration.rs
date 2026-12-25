@@ -27,13 +27,32 @@ use super::slot_control_plane::SlotControlPlane;
 use super::slot_table::{crc16, SlotId, SlotTable, TOTAL_SLOTS};
 use crate::error::{Error, RaftError, Result};
 use crate::metrics::CacheMetrics;
-use crate::types::{CacheCommand, NodeId};
+use crate::types::{CacheCommand, NodeId, SlotHandover};
 use bytes::Bytes;
+use futures::stream::{self, StreamExt, TryStreamExt};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// How many keys of a batch are written at the same time.
+const CONCURRENT_KEY_WRITES: usize = 32;
+
+/// How many slots are migrated at the same time.
+const CONCURRENT_SLOTS: usize = 8;
+
+/// How long to keep retrying to delete source data before completing without it.
+const SOURCE_DELETE_PATIENCE_MS: u64 = 10_000;
+
+/// How often to try again to delete source data after completing without it.
+const SOURCE_CLEANUP_INTERVAL_MS: u64 = 1_000;
+
+/// When to give up on that. The shard may not exist on any node any more.
+const SOURCE_CLEANUP_TIMEOUT_MS: u64 = 600_000;
+
+/// Number of migration events kept in the event log.
+const MAX_EVENT_LOG_ENTRIES: usize = 100_000;
 
 /// Migration phase state machine.
 ///
@@ -288,6 +307,9 @@ pub struct SlotMigrationRecord {
     pub keys_migrated: u64,
     /// Which node drove this migration to completion (None if sync-completed from slot table).
     pub completed_by_node: Option<NodeId>,
+    /// Set in the target shard's Raft state machine once a driver has committed PREPARED.
+    /// That driver may delete the source data at any time, even after it was replaced.
+    pub is_validated: bool,
 }
 
 impl SlotMigrationRecord {
@@ -305,6 +327,7 @@ impl SlotMigrationRecord {
             last_progress_at: now,
             keys_migrated: 0,
             completed_by_node: None,
+            is_validated: false,
         }
     }
 
@@ -322,6 +345,7 @@ impl SlotMigrationRecord {
             last_progress_at: now,
             keys_migrated: 0,
             completed_by_node: None,
+            is_validated: false,
         }
     }
 
@@ -396,6 +420,10 @@ pub enum MigrationRaftCommand {
         migration_id: MigrationId,
         /// The node claiming ownership.
         leader_id: NodeId,
+        /// Whether the node knows that the last migration of the slot to this shard is
+        /// complete, so that this is the next one. Otherwise the claim has no effect
+        /// if that one was completed in the meantime.
+        is_next_migration: bool,
         /// Timestamp proposed by the leader (ms since epoch).
         /// This ensures deterministic state machine replay.
         proposed_at: u64,
@@ -563,7 +591,30 @@ pub trait MigrationDataAccessor: Send + Sync {
     ) -> Result<Vec<(Vec<u8>, Option<Bytes>)>>;
 
     /// Import key-value pairs to a shard (idempotent).
+    ///
+    /// A key the shard already holds keeps its value, because clients write to
+    /// the new owner while the old data is still being copied.
     async fn import_keys(&self, shard_id: ShardId, data: &[(Vec<u8>, Bytes)]) -> Result<()>;
+
+    /// Copy keys from one shard to another, skipping keys the source no longer has.
+    ///
+    /// Returns the number of keys copied.
+    async fn migrate_keys(
+        &self,
+        from_shard: ShardId,
+        to_shard: ShardId,
+        keys: &[Vec<u8>],
+    ) -> Result<u64> {
+        // Default implementation: entries without their expiration time
+        let data: Vec<(Vec<u8>, Bytes)> = self
+            .get_keys(from_shard, keys)
+            .await?
+            .into_iter()
+            .filter_map(|(k, v)| v.map(|v| (k, v)))
+            .collect();
+        self.import_keys(to_shard, &data).await?;
+        Ok(data.len() as u64)
+    }
 
     /// Get the current log index for a shard.
     async fn current_log_index(&self, shard_id: ShardId) -> Result<u64>;
@@ -640,15 +691,47 @@ pub trait MigrationDataAccessor: Send + Sync {
     /// Raft replication lag. This method ensures the local storage is consistent
     /// with the source shard leader before reading data.
     ///
-    /// Returns Ok(()) when sync is complete or times out.
+    /// Fails if that cannot be confirmed. Copying stale data and then deleting the
+    /// source would lose writes.
     async fn wait_for_source_sync(&self, _shard_id: ShardId) -> Result<()> {
         // Default implementation: sync storage and return
         self.sync_storage(_shard_id).await
     }
 
+    /// Record in the logs of both shards that a slot has moved.
+    ///
+    /// Afterwards the old shard turns away clients that still write to the slot there.
+    /// `epoch` is a topology epoch in which the new shard owns the slot.
+    async fn hand_over_slot(
+        &self,
+        _from_shard: ShardId,
+        _to_shard: ShardId,
+        _slot_id: SlotId,
+        _epoch: u64,
+    ) -> Result<()> {
+        // Default implementation: no other node writes to the shards
+        Ok(())
+    }
+
+    /// Get the keys of a slot that a migration copied to a shard and that no client
+    /// has written there since.
+    async fn imported_keys(&self, _shard_id: ShardId, _slot_id: SlotId) -> Result<Vec<Vec<u8>>> {
+        // Default implementation: copies are not tracked
+        Ok(Vec::new())
+    }
+
+    /// Undo the import of keys, except for those a client has written since.
+    async fn revoke_imports(&self, _shard_id: ShardId, _keys: Vec<Vec<u8>>) -> Result<()> {
+        // Default implementation: copies are not tracked
+        Ok(())
+    }
+
     /// Delete all data for a slot from a shard.
     /// Called after PREPARED state is committed to clean up source.
-    async fn delete_slot_data(&self, shard_id: ShardId, slot_id: SlotId) -> Result<()>;
+    ///
+    /// `epoch` is a topology epoch in which another shard owns the slot. If the slot
+    /// has come back later, its data must stay.
+    async fn delete_slot_data(&self, shard_id: ShardId, slot_id: SlotId, epoch: u64) -> Result<()>;
 
     /// Check if a key was written by this migration (for idempotency).
     async fn is_migration_key_written(
@@ -679,6 +762,14 @@ pub trait MigrationDataAccessor: Send + Sync {
     fn is_target_shard_leader(&self, to_shard: ShardId) -> bool;
 
     // ==================== Raft-Based Migration Coordination ====================
+
+    /// Check if shards are Raft groups.
+    ///
+    /// Otherwise this node holds the only copy of its shards, and there is nobody
+    /// to agree with on the progress of a migration.
+    fn has_shard_raft(&self) -> bool {
+        true
+    }
 
     /// Get the ShardRaftNode for a shard.
     ///
@@ -770,12 +861,47 @@ pub struct SlotMigrator {
     /// Whether the migrator is running.
     running: std::sync::atomic::AtomicBool,
 
+    /// Number of times the loop was started or stopped. A loop ends when this
+    /// changes, so there is never more than one.
+    loop_generation: std::sync::atomic::AtomicU64,
+
     /// Whether we had active migrations in the previous iteration.
     /// Used to detect and log when all migrations complete.
     had_active_migrations: std::sync::atomic::AtomicBool,
 
-    /// Ordered event log for all migration events (for testing/debugging).
+    /// Ordered event log for the most recent migration events (for testing/debugging).
     event_log: RwLock<Vec<MigrationEvent>>,
+
+    /// When this node last saw a slot's migration to a shard complete (ms since epoch).
+    ///
+    /// The shard's Raft state machine keeps the record of a finished migration.
+    /// This tells that old record from the completion of a new migration of the
+    /// same slot to the same shard.
+    completions_seen: RwLock<HashMap<(SlotId, ShardId), u64>>,
+
+    /// Slots this node copied and validated, so it also completes their migration.
+    ///
+    /// The Prepared phase reaches every node through Raft, so the phase alone
+    /// does not tell who drives the migration.
+    prepared_here: RwLock<HashSet<SlotId>>,
+
+    /// Slots that a shard may still have data of although their migration is complete.
+    uncleaned_sources: RwLock<HashMap<(SlotId, ShardId), UncleanedSource>>,
+
+    /// Held shared during every step of a migration, and exclusively while slots are
+    /// given to other shards. See `pause_steps`.
+    step_lock: tokio::sync::RwLock<()>,
+}
+
+/// Source data that has to be deleted after the migration.
+#[derive(Debug, Clone, Copy)]
+struct UncleanedSource {
+    /// A topology epoch in which another shard owns the slot.
+    epoch: u64,
+    /// When to try next (ms since epoch).
+    next_attempt_at: u64,
+    /// When to give up (ms since epoch).
+    give_up_at: u64,
 }
 
 /// Migration statistics.
@@ -797,9 +923,29 @@ impl SlotMigrator {
             stats: RwLock::new(MigrationStats::default()),
             metrics: None,
             running: std::sync::atomic::AtomicBool::new(false),
+            loop_generation: std::sync::atomic::AtomicU64::new(0),
             had_active_migrations: std::sync::atomic::AtomicBool::new(false),
             event_log: RwLock::new(Vec::new()),
+            completions_seen: RwLock::new(HashMap::new()),
+            prepared_here: RwLock::new(HashSet::new()),
+            uncleaned_sources: RwLock::new(HashMap::new()),
+            step_lock: tokio::sync::RwLock::new(()),
         }
+    }
+
+    /// Wait for the running steps and hold back new ones until the guard is dropped.
+    ///
+    /// Reassign slots and register their migrations only while holding it. A step
+    /// waits for Raft and other nodes and then records its result for the slot. If
+    /// the slot had been given to another shard meanwhile, the new migration would
+    /// be taken for a finished one, and data that was never copied would be lost.
+    pub async fn pause_steps(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.step_lock.write().await
+    }
+
+    /// Hold back topology changes until the guard is dropped, see `pause_steps`.
+    pub(super) async fn begin_step(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        self.step_lock.read().await
     }
 
     /// Create with default configuration.
@@ -838,7 +984,11 @@ impl SlotMigrator {
         event_type: MigrationEventType,
         phase_duration_ms: Option<u64>,
     ) {
-        self.event_log.write().push(MigrationEvent {
+        let mut event_log = self.event_log.write();
+        if event_log.len() >= MAX_EVENT_LOG_ENTRIES {
+            event_log.drain(..MAX_EVENT_LOG_ENTRIES / 2);
+        }
+        event_log.push(MigrationEvent {
             slot_id,
             from_shard,
             to_shard,
@@ -847,6 +997,43 @@ impl SlotMigrator {
             node_id: self.node_id,
             phase_duration_ms,
         });
+    }
+
+    /// Remember that this node has seen a slot's migration to a shard complete.
+    ///
+    /// Completions up to that time say nothing about a later migration of the slot to
+    /// the same shard.
+    pub(super) fn note_completion(&self, slot_id: SlotId, to_shard: ShardId, completed_at: u64) {
+        let mut seen = self.completions_seen.write();
+        let last = seen.entry((slot_id, to_shard)).or_insert(0);
+        *last = completed_at.max(*last);
+    }
+
+    /// Check if a record from a Raft state machine is left over from an earlier
+    /// migration rather than about the migration in `local`.
+    fn is_outdated_raft_record(
+        &self,
+        raft_record: &SlotMigrationRecord,
+        local: Option<&SlotMigrationRecord>,
+    ) -> bool {
+        if raft_record.phase.is_completed() {
+            let seen = self.completions_seen.read();
+            let key = (raft_record.slot_id, raft_record.to_shard);
+            if seen
+                .get(&key)
+                .is_some_and(|last| raft_record.updated_at <= *last)
+            {
+                return true;
+            }
+        } else if local.is_some_and(|local| raft_record.updated_at < local.created_at) {
+            return true;
+        }
+
+        // A completion counts even if this node has given up on that epoch
+        local.is_some_and(|local| {
+            raft_record.to_shard != local.to_shard
+                || (raft_record.id.epoch < local.id.epoch && !raft_record.phase.is_completed())
+        })
     }
 
     /// Compute duration since the last event matching the predicate for a given slot.
@@ -888,6 +1075,7 @@ impl SlotMigrator {
     pub fn register_migration(&self, slot_id: SlotId, from_shard: ShardId, to_shard: ShardId) {
         let record = SlotMigrationRecord::new(slot_id, from_shard, to_shard);
         self.migrations.write().insert(slot_id, record);
+        self.prepared_here.write().remove(&slot_id);
         self.record_event(
             slot_id,
             from_shard,
@@ -903,6 +1091,7 @@ impl SlotMigrator {
         for (slot_id, from, to) in moves {
             let record = SlotMigrationRecord::new(*slot_id, *from, *to);
             migrations.insert(*slot_id, record);
+            self.prepared_here.write().remove(slot_id);
         }
         // Release lock before recording events
         drop(migrations);
@@ -962,9 +1151,10 @@ impl SlotMigrator {
                     // so mark our local record as completed
                     // completed_by_node = None indicates sync-completion (not driven by this node)
                     record.completed_by_node = None;
-                    record.set_phase(MigrationPhase::Completed {
-                        completed_at: crate::multiraft::slot_migration::now_ms(),
-                    });
+                    let now = now_ms();
+                    record.set_phase(MigrationPhase::Completed { completed_at: now });
+                    self.prepared_here.write().remove(&slot_id);
+                    self.note_completion(slot_id, record.to_shard, now);
                     sync_completed_events.push((slot_id, record.from_shard, record.to_shard));
                     completed_count += 1;
                     tracing::debug!(
@@ -992,12 +1182,12 @@ impl SlotMigrator {
                 Some(existing) => {
                     // Replace if:
                     // 1. Existing migration is completed/cleaned, OR
-                    // 2. Migration direction has REVERSED (e.g., ADD → REMOVE scenario)
-                    //    When direction reverses, the old migration is obsolete and should
-                    //    be replaced. This happens when a shard is added then quickly removed.
+                    // 2. It moves the slot between other shards, e.g. in reverse
+                    //    after a shard was added and quickly removed. The slot
+                    //    table decides, so the old migration is obsolete.
                     let is_completed = !existing.phase.is_in_progress();
-                    let is_reversed = existing.from_shard == to && existing.to_shard == from;
-                    is_completed || is_reversed
+                    let is_obsolete = existing.from_shard != from || existing.to_shard != to;
+                    is_completed || is_obsolete
                 }
             };
 
@@ -1010,6 +1200,7 @@ impl SlotMigrator {
                 );
                 let record = SlotMigrationRecord::new(slot_id, from, to);
                 migrations.insert(slot_id, record);
+                self.prepared_here.write().remove(&slot_id);
                 inserted_count += 1;
             }
         }
@@ -1181,7 +1372,8 @@ impl SlotMigrator {
 
         MigrationStatus {
             active_migrations: active,
-            completed_migrations: completed + stats.completed as usize,
+            // Finished records stay in the map, so the two counts overlap
+            completed_migrations: completed.max(stats.completed as usize),
             failed_migrations: failed + stats.failed as usize,
             total_keys_migrated: stats.keys_migrated,
             by_phase,
@@ -1221,11 +1413,12 @@ impl SlotMigrator {
     ) {
         use std::sync::atomic::Ordering;
 
+        let generation = self.loop_generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.running.store(true, Ordering::SeqCst);
 
         tracing::info!("Starting slot migration loop");
 
-        while self.running.load(Ordering::SeqCst) {
+        while self.loop_generation.load(Ordering::SeqCst) == generation {
             // Process pending migrations
             if let Err(e) = self.process_migrations(&accessor, &control_plane).await {
                 tracing::warn!(error = %e, "Error in migration loop");
@@ -1240,6 +1433,7 @@ impl SlotMigrator {
     /// Stop the migration loop.
     pub fn stop(&self) {
         use std::sync::atomic::Ordering;
+        self.loop_generation.fetch_add(1, Ordering::SeqCst);
         self.running.store(false, Ordering::SeqCst);
     }
 
@@ -1264,11 +1458,23 @@ impl SlotMigrator {
         let mut migrations = self.migrations.write();
 
         for raft_record in raft_records {
-            if let Some(local_record) = migrations.get_mut(&raft_record.slot_id) {
-                // Only update if Raft state is more advanced than local state
-                if raft_record.phase.is_more_advanced_than(&local_record.phase) {
-                    // Track transitions to Completed so we can update slot table + emit events
-                    let was_in_progress = local_record.phase.is_in_progress();
+            let local_record = migrations.get_mut(&raft_record.slot_id);
+            if self.is_outdated_raft_record(&raft_record, local_record.as_deref()) {
+                continue;
+            }
+            // Not the time on this node, whose clock may be behind that of the node that
+            // completed the migration
+            let note_completion = |record: &SlotMigrationRecord| {
+                self.note_completion(record.slot_id, record.to_shard, record.updated_at);
+            };
+
+            if let Some(local_record) = local_record {
+                // Update if Raft state is more advanced than local state, or if
+                // another node has taken the migration over in a newer epoch
+                let was_in_progress = local_record.phase.is_in_progress();
+                let was_completed = local_record.phase.is_completed();
+                let taken_over = was_in_progress && raft_record.id.epoch > local_record.id.epoch;
+                if taken_over || raft_record.phase.is_more_advanced_than(&local_record.phase) {
                     tracing::debug!(
                         slot_id = raft_record.slot_id,
                         old_phase = local_record.phase.name(),
@@ -1276,14 +1482,18 @@ impl SlotMigrator {
                         node_id = self.node_id,
                         "Syncing more advanced phase from Raft state machine"
                     );
+                    local_record.id = raft_record.id.clone();
                     local_record.phase = raft_record.phase.clone();
                     local_record.updated_at = raft_record.updated_at;
                     local_record.last_progress_at = raft_record.last_progress_at;
                     updated += 1;
+                    if taken_over || raft_record.phase.is_completed() {
+                        self.prepared_here.write().remove(&raft_record.slot_id);
+                    }
 
-                    // If Raft says Completed and our local record was still in-progress,
+                    // If Raft says Completed and our local record was not yet,
                     // update the slot table so non-owner nodes transition Migrating → Imported.
-                    if was_in_progress && raft_record.phase.is_completed() {
+                    if !was_completed && raft_record.phase.is_completed() {
                         newly_completed.push((
                             raft_record.slot_id,
                             local_record.from_shard,
@@ -1291,22 +1501,27 @@ impl SlotMigrator {
                         ));
                     }
                 }
-            } else {
-                // Raft has a record we don't have locally - add it
+                // With another ID it may be a later migration, which this node has yet to
+                // hear of
+                if raft_record.phase.is_completed() && raft_record.id == local_record.id {
+                    note_completion(&raft_record);
+                }
+            } else if raft_record.phase.is_completed() {
+                // A migration this node did not know about. Migrations still in
+                // progress are registered from the slot table, which also knows
+                // the source shard.
                 tracing::debug!(
                     slot_id = raft_record.slot_id,
                     phase = raft_record.phase.name(),
                     node_id = self.node_id,
                     "Adding migration from Raft state machine"
                 );
-                // If the new record is already completed, also mark the slot table
-                if raft_record.phase.is_completed() {
-                    newly_completed.push((
-                        raft_record.slot_id,
-                        raft_record.from_shard,
-                        raft_record.to_shard,
-                    ));
-                }
+                newly_completed.push((
+                    raft_record.slot_id,
+                    raft_record.from_shard,
+                    raft_record.to_shard,
+                ));
+                note_completion(&raft_record);
                 migrations.insert(raft_record.slot_id, raft_record);
                 updated += 1;
             }
@@ -1348,6 +1563,8 @@ impl SlotMigrator {
         accessor: &Arc<A>,
         control_plane: &Option<Arc<SlotControlPlane>>,
     ) -> Result<()> {
+        let step = self.begin_step().await;
+
         // Sync migrations from slot table state to ensure all nodes know about
         // pending migrations (important when shard removal was triggered on another node)
         self.sync_from_slot_table();
@@ -1365,6 +1582,7 @@ impl SlotMigrator {
                 .cloned()
                 .collect()
         };
+        drop(step);
 
         // Count phases for metrics and logging
         let pending_count = pending
@@ -1419,110 +1637,37 @@ impl SlotMigrator {
         // This prevents the scenario where claiming all 200+ slots blocks
         // processing of already-claimed slots for minutes.
         let max_pending_per_iteration = 50; // Limit new claims per iteration
-        let mut pending_processed = 0;
 
         // Partition into non-pending and pending
-        let (non_pending, pending_only): (Vec<_>, Vec<_>) = pending
+        let (non_pending, mut pending_only): (Vec<_>, Vec<_>) = pending
             .into_iter()
             .partition(|r| !matches!(r.phase, MigrationPhase::Pending));
+        // Only the leader of a slot's new shard can claim it. Slots of a shard without a
+        // leader would use up the limit for as long as that lasts.
+        pending_only.retain(|record| Self::leads_target(record, accessor));
+        pending_only.truncate(max_pending_per_iteration); // Rest in next iteration
 
-        // Process non-pending first (Claimed, Scanning, Streaming, CatchingUp, Prepared)
-        for record in non_pending {
-            if let Err(e) = self
-                .advance_migration(record.slot_id, accessor, control_plane)
-                .await
-            {
-                // Only mark as failed for permanent (non-retryable) errors.
-                // Transient errors like NotLeader should be silently retried on the next
-                // iteration - they don't indicate a migration failure, just that the
-                // operation couldn't be performed right now (e.g., leader election in progress,
-                // different shard leader, etc.).
-                if e.is_retryable() {
-                    tracing::debug!(
-                        slot_id = record.slot_id,
-                        phase = record.phase.name(),
-                        error = %e,
-                        "Transient error advancing migration, will retry"
-                    );
-                } else {
-                    tracing::warn!(
-                        slot_id = record.slot_id,
-                        phase = record.phase.name(),
-                        error = %e,
-                        "Failed to advance migration (permanent error)"
-                    );
-
-                    // Mark as failed only for permanent errors
-                    if let Some(record) = self.migrations.write().get_mut(&record.slot_id) {
-                        let error = e.to_string();
-                        record.mark_failed(error.clone());
-                        let retry_count = match &record.phase {
-                            MigrationPhase::Failed { retry_count, .. } => *retry_count,
-                            _ => 0,
-                        };
-                        self.record_event(
-                            record.slot_id,
-                            record.from_shard,
-                            record.to_shard,
-                            MigrationEventType::Failed { error, retry_count },
-                        );
-                    }
-                }
-            }
+        // Slots are independent of each other, and each step mostly waits for Raft,
+        // so advance several at a time.
+        for records in [non_pending, pending_only] {
+            stream::iter(records)
+                .for_each_concurrent(CONCURRENT_SLOTS, |record| {
+                    self.advance_or_mark_failed(record, accessor, control_plane)
+                })
+                .await;
         }
 
-        // Process limited pending (new claims)
-        for record in pending_only {
-            if pending_processed >= max_pending_per_iteration {
-                break; // Process rest in next iteration
-            }
+        {
+            let _step = self.begin_step().await;
 
-            if let Err(e) = self
-                .advance_migration(record.slot_id, accessor, control_plane)
-                .await
-            {
-                // Only mark as failed for permanent (non-retryable) errors.
-                if e.is_retryable() {
-                    tracing::debug!(
-                        slot_id = record.slot_id,
-                        phase = record.phase.name(),
-                        error = %e,
-                        "Transient error advancing migration, will retry"
-                    );
-                } else {
-                    tracing::warn!(
-                        slot_id = record.slot_id,
-                        phase = record.phase.name(),
-                        error = %e,
-                        "Failed to advance migration (permanent error)"
-                    );
+            // Handle retries for failed migrations
+            self.process_retries().await;
 
-                    // Mark as failed only for permanent errors
-                    if let Some(record) = self.migrations.write().get_mut(&record.slot_id) {
-                        let error = e.to_string();
-                        record.mark_failed(error.clone());
-                        let retry_count = match &record.phase {
-                            MigrationPhase::Failed { retry_count, .. } => *retry_count,
-                            _ => 0,
-                        };
-                        self.record_event(
-                            record.slot_id,
-                            record.from_shard,
-                            record.to_shard,
-                            MigrationEventType::Failed { error, retry_count },
-                        );
-                    }
-                }
-            }
-
-            pending_processed += 1;
+            // Check for and takeover stale migrations
+            self.process_stale_migrations(accessor).await;
         }
 
-        // Handle retries for failed migrations
-        self.process_retries().await;
-
-        // Check for and takeover stale migrations
-        self.process_stale_migrations(accessor).await;
+        self.clean_up_sources(accessor).await;
 
         // Re-count active migrations AFTER processing (some may have completed)
         let active_after: usize = self
@@ -1558,10 +1703,67 @@ impl SlotMigrator {
             );
         }
 
+        // Migrations driven by other nodes also count towards draining a shard
+        if let Some(control_plane) = control_plane {
+            control_plane.refresh_draining_shards();
+        }
+
         // Garbage collect tombstoned shards that have passed the grace period
         self.gc_tombstoned_shards(accessor, control_plane);
 
         Ok(())
+    }
+
+    /// Advance a migration, and mark it as failed if the error is permanent.
+    async fn advance_or_mark_failed<A: MigrationDataAccessor>(
+        &self,
+        record: SlotMigrationRecord,
+        accessor: &Arc<A>,
+        control_plane: &Option<Arc<SlotControlPlane>>,
+    ) {
+        let _step = self.begin_step().await;
+        let Err(e) = self
+            .advance_migration(record.slot_id, accessor, control_plane)
+            .await
+        else {
+            return;
+        };
+
+        // Only mark as failed for permanent (non-retryable) errors.
+        // Transient errors like NotLeader should be silently retried on the next
+        // iteration - they don't indicate a migration failure, just that the
+        // operation couldn't be performed right now (e.g., leader election in progress,
+        // different shard leader, etc.).
+        if e.is_retryable() {
+            tracing::debug!(
+                slot_id = record.slot_id,
+                phase = record.phase.name(),
+                error = %e,
+                "Transient error advancing migration, will retry"
+            );
+            return;
+        }
+
+        tracing::warn!(
+            slot_id = record.slot_id,
+            phase = record.phase.name(),
+            error = %e,
+            "Failed to advance migration (permanent error)"
+        );
+        if let Some(record) = self.migrations.write().get_mut(&record.slot_id) {
+            let error = e.to_string();
+            record.mark_failed(error.clone());
+            let retry_count = match &record.phase {
+                MigrationPhase::Failed { retry_count, .. } => *retry_count,
+                _ => 0,
+            };
+            self.record_event(
+                record.slot_id,
+                record.from_shard,
+                record.to_shard,
+                MigrationEventType::Failed { error, retry_count },
+            );
+        }
     }
 
     /// Garbage collect tombstoned shards that have passed the grace period.
@@ -1581,20 +1783,15 @@ impl SlotMigrator {
         let gc_candidates = cp.get_gc_candidates();
 
         for shard_id in gc_candidates {
-            tracing::info!(
-                shard_id,
-                node_id = self.node_id,
-                "Garbage collecting tombstoned shard"
-            );
-
             // Step 1: Clean up shard resources (Raft node, router entry, storage)
             if let Err(e) = accessor.gc_tombstoned_shard(shard_id) {
-                tracing::warn!(
+                // Keep the shard: reads still fall back to the data it holds
+                tracing::debug!(
                     shard_id,
                     error = %e,
-                    "Error cleaning up tombstoned shard resources"
+                    "Tombstoned shard cannot be cleaned up yet"
                 );
-                // Continue to try GC from control plane anyway
+                continue;
             }
 
             // Step 2: Remove from control plane's shard_states
@@ -1670,7 +1867,7 @@ impl SlotMigrator {
 
         // Once a node drives a migration locally through Scanning/Streaming/CatchingUp/Prepared,
         // it must continue to Completed even if it's no longer the target shard leader.
-        // transition_to_completed() handles NotLeader via local fallback + mark_imported().
+        // Raft passes its proposals on to the new leader.
         //
         // This is important because:
         // 1. Local work phases (Scanning, Streaming, CatchingUp) don't go through Raft
@@ -1683,12 +1880,19 @@ impl SlotMigrator {
         // records, which are Raft-committed and thus authoritative.
         let is_migration_owner = match &record.phase {
             MigrationPhase::Claimed { owner_node, .. } => *owner_node == self.node_id,
-            // For local work phases (+ Prepared), the owner IS this node if we have a record
+            // For local work phases, the owner IS this node if we have a record
             // in this phase (only the owner transitions to these phases)
             MigrationPhase::Scanning { .. }
             | MigrationPhase::Streaming { .. }
-            | MigrationPhase::CatchingUp { .. }
-            | MigrationPhase::Prepared { .. } => true, // Owner drives through Prepared to Completed
+            | MigrationPhase::CatchingUp { .. } => true,
+            // Owner drives through Prepared to Completed. The other nodes leave it
+            // alone; if the owner is gone, they take the stale migration over.
+            MigrationPhase::Prepared { .. } => {
+                if !self.prepared_here.read().contains(&slot_id) {
+                    return Ok(());
+                }
+                true
+            }
             // For terminal/initial phases, only target leader should drive
             MigrationPhase::Pending
             | MigrationPhase::Completed { .. }
@@ -1713,7 +1917,14 @@ impl SlotMigrator {
                 // After successful claim, immediately transition to Scanning
                 // instead of waiting for the next iteration. This dramatically
                 // speeds up migrations by avoiding the iteration delay.
-                self.transition_to_scanning(slot_id).await?;
+                // claim_migration also returns Ok when this node may not claim,
+                // e.g. because it is not the target shard leader.
+                let claimed = self
+                    .get_migration(slot_id)
+                    .is_some_and(|r| r.phase.is_claimed_by(self.node_id));
+                if claimed {
+                    self.transition_to_scanning(slot_id).await?;
+                }
             }
             MigrationPhase::Claimed {
                 owner_node,
@@ -1829,10 +2040,34 @@ impl SlotMigrator {
             }
         }
 
+        // The target shard still has the record of the last migration that brought it
+        // this slot. It ignores claims with an older epoch, and drivers that share an
+        // epoch could not tell which of them has been replaced.
+        let raft_node = accessor.get_shard_raft_node(record.to_shard);
+        let state_machine = raft_node
+            .as_ref()
+            .map(|node| node.migration_state_machine());
+        let last = state_machine
+            .and_then(|state_machine| state_machine.get_migration(slot_id))
+            .map(|last| SlotMigrationRecord {
+                to_shard: record.to_shard, // It does not know the shards
+                ..last
+            });
+        let epoch = last.as_ref().map_or(record.id.epoch, |last| {
+            record.id.epoch.max(last.id.epoch + 1)
+        });
+        let is_next_migration = last.as_ref().is_some_and(|last| last.phase.is_completed());
+        if is_next_migration
+            && last.is_some_and(|last| !self.is_outdated_raft_record(&last, Some(record)))
+        {
+            return Ok(()); // It is this one. The next sync brings the news
+        }
+
         // Try to propose through target shard's Raft
         let command = MigrationRaftCommand::Claim {
-            migration_id: record.id.clone(),
+            migration_id: MigrationId::new(slot_id, epoch),
             leader_id: self.node_id,
+            is_next_migration,
             proposed_at: now_ms(),
         };
 
@@ -1841,12 +2076,16 @@ impl SlotMigrator {
             .await
         {
             Ok(_) => {
+                // The claim has no effect if the migration was completed just before
+                if state_machine.is_some_and(|sm| !sm.is_claimed_by(slot_id, self.node_id)) {
+                    return Ok(());
+                }
                 // Apply to local state ONLY after successful Raft commit
-                self.apply_claim_to_local_state(slot_id);
+                self.apply_claim_to_local_state(slot_id, epoch);
                 tracing::info!(
                     slot_id,
                     node_id = self.node_id,
-                    epoch = record.id.epoch,
+                    epoch,
                     target_shard = record.to_shard,
                     "Migration claim committed via Raft"
                 );
@@ -1881,7 +2120,7 @@ impl SlotMigrator {
 
     /// Apply a successful claim to local state.
     /// Only called after Raft has committed the claim.
-    fn apply_claim_to_local_state(&self, slot_id: SlotId) {
+    fn apply_claim_to_local_state(&self, slot_id: SlotId, claim_epoch: u64) {
         let now = now_ms();
         let claimed_phase = MigrationPhase::Claimed {
             owner_node: self.node_id,
@@ -1898,7 +2137,7 @@ impl SlotMigrator {
                 return;
             }
 
-            let claim_epoch = record.id.epoch;
+            record.id.epoch = claim_epoch;
             record.set_phase(MigrationPhase::Claimed {
                 owner_node: self.node_id,
                 claim_epoch,
@@ -1924,14 +2163,59 @@ impl SlotMigrator {
         target_shard: ShardId,
         accessor: &Arc<A>,
     ) -> Result<()> {
+        if !accessor.has_shard_raft() {
+            return Ok(());
+        }
+
         // Get target shard's RaftNode
         let raft_node = accessor
             .get_shard_raft_node(target_shard)
             .ok_or(Error::ShardNotFound(target_shard))?;
 
-        // Propose the migration command
-        raft_node.propose_migration(command).await?;
+        // Only the leader claims a migration. It may lose the leadership before it is
+        // done, and the other nodes only learn about the progress through Raft.
+        if matches!(command, MigrationRaftCommand::Claim { .. }) {
+            raft_node.propose_migration(command).await?;
+        } else {
+            raft_node.propose_migration_progress(command).await?;
+        }
         Ok(())
+    }
+
+    /// Make sure that no more client writes reach the source, and that this node has
+    /// all that did.
+    async fn hand_over_slot<A: MigrationDataAccessor>(
+        &self,
+        record: &SlotMigrationRecord,
+        accessor: &Arc<A>,
+    ) -> Result<()> {
+        let epoch = self.slot_table.epoch().value();
+        accessor
+            .hand_over_slot(record.from_shard, record.to_shard, record.slot_id, epoch)
+            .await?;
+        accessor.wait_for_source_sync(record.from_shard).await
+    }
+
+    /// Check with the target shard's leader whether this node still drives a migration.
+    ///
+    /// Another node takes over a migration that seems stale, and this one may not have
+    /// heard of that yet. Two drivers must not delete the source data and compare the
+    /// copies with it at the same time: the copies would be taken for outdated ones.
+    async fn is_still_driver<A: MigrationDataAccessor>(
+        &self,
+        record: &SlotMigrationRecord,
+        accessor: &Arc<A>,
+    ) -> Result<bool> {
+        let Some(raft_node) = accessor.get_shard_raft_node(record.to_shard) else {
+            return Ok(true);
+        };
+        accessor.wait_for_source_sync(record.to_shard).await?;
+        let current = raft_node
+            .migration_state_machine()
+            .get_migration(record.slot_id);
+        Ok(current.map_or(true, |current| {
+            current.id.epoch == record.id.epoch && !current.phase.is_completed()
+        }))
     }
 
     /// Transition from Claimed to Scanning.
@@ -1975,16 +2259,16 @@ impl SlotMigrator {
             .cloned()
             .ok_or(Error::MigrationNotFound(slot_id as u32))?;
 
-        // On first scan batch, ensure source shard data is replicated and visible.
-        // This is critical when this node is a follower for the source shard, as
-        // Raft replication lag could cause us to miss keys.
+        // On first scan batch, ensure source shard data is final, replicated and
+        // visible. This is critical when this node is a follower for the source shard,
+        // as Raft replication lag could cause us to miss keys.
         if cursor.is_none() {
             tracing::debug!(
                 slot_id,
                 from_shard = record.from_shard,
-                "Waiting for source shard replication sync before scanning"
+                "Handing over the slot before scanning"
             );
-            accessor.wait_for_source_sync(record.from_shard).await?;
+            self.hand_over_slot(&record, accessor).await?;
         }
 
         tracing::trace!(
@@ -2027,22 +2311,24 @@ impl SlotMigrator {
                     "Migration reversed: source has no data, target already has data. Skipping transfer."
                 );
 
+                // The other nodes wait for the completion as well
+                self.propose_completed(&record, accessor).await?;
+
                 // Mark migration as completed - data is already at target
-                let mut migrations = self.migrations.write();
-                let (from_shard, to_shard) = if let Some(record) = migrations.get_mut(&slot_id) {
+                let now = now_ms();
+                if let Some(record) = self.migrations.write().get_mut(&slot_id) {
                     record.keys_migrated = 0; // No transfer needed
                     record.completed_by_node = Some(self.node_id);
-                    record.set_phase(MigrationPhase::Completed {
-                        completed_at: std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() as u64,
-                    });
-                    (record.from_shard, record.to_shard)
-                } else {
-                    (0, 0)
-                };
-                drop(migrations);
+                    record.set_phase(MigrationPhase::Completed { completed_at: now });
+                }
+                // Replicas of the source on other nodes may still have some keys
+                self.clean_up_source_later(&record, accessor);
+                // The slot table must agree, or the slot is registered for
+                // migration again
+                self.slot_table.mark_imported(slot_id);
+                self.prepared_here.write().remove(&slot_id);
+                self.note_completion(slot_id, record.to_shard, now);
+                let (from_shard, to_shard) = (record.from_shard, record.to_shard);
 
                 // Record SkippedReversed event
                 self.record_event(
@@ -2161,22 +2447,13 @@ impl SlotMigrator {
             return Ok(());
         }
 
-        // Get values for the keys
-        let kv_pairs = accessor.get_keys(record.from_shard, &keys).await?;
-
-        // Filter to only keys with values
-        let data: Vec<(Vec<u8>, Bytes)> = kv_pairs
-            .into_iter()
-            .filter_map(|(k, v)| v.map(|v| (k, v)))
-            .collect();
-
-        let transferred = data.len();
-
-        // Import to target (idempotent)
-        accessor.import_keys(record.to_shard, &data).await?;
+        // Copy the entries to the target (idempotent)
+        let transferred = accessor
+            .migrate_keys(record.from_shard, record.to_shard, &keys)
+            .await?;
 
         // Update state
-        let new_transferred = keys_transferred + transferred as u64;
+        let new_transferred = keys_transferred + transferred;
         let new_last_key = keys.last().cloned();
 
         let mut migrations = self.migrations.write();
@@ -2198,7 +2475,7 @@ impl SlotMigrator {
         }
 
         // Update stats
-        self.stats.write().keys_migrated += transferred as u64;
+        self.stats.write().keys_migrated += transferred;
 
         // Update slot table progress
         self.slot_table
@@ -2281,8 +2558,47 @@ impl SlotMigrator {
             .cloned()
             .ok_or(Error::MigrationNotFound(slot_id as u32))?;
 
-        // Validate migration before transitioning to PREPARED
-        let validation = self.validate_migration(&record, accessor).await?;
+        // Clients still delete keys from the source, and this node may only be a
+        // follower in the target shard by now
+        accessor.wait_for_source_sync(record.from_shard).await?;
+        accessor.wait_for_source_sync(record.to_shard).await?;
+
+        // Copy keys that did not reach the target
+        let missing = self.find_missing_keys(&record, accessor).await?;
+        if !missing.is_empty() {
+            tracing::debug!(
+                slot_id,
+                missing = missing.len(),
+                "Copying keys missing from migration target"
+            );
+            let copied = accessor
+                .migrate_keys(record.from_shard, record.to_shard, &missing)
+                .await?;
+            self.stats.write().keys_migrated += copied;
+            if let Some(record) = self.migrations.write().get_mut(&slot_id) {
+                record.keys_migrated += copied;
+                record.touch_progress();
+            }
+            // Clients may have deleted some of them meanwhile
+            accessor.wait_for_source_sync(record.from_shard).await?;
+            accessor.wait_for_source_sync(record.to_shard).await?;
+        }
+
+        if self.revoke_outdated_copies(&record, accessor).await? {
+            if let Some(record) = self.migrations.write().get_mut(&slot_id) {
+                record.touch_progress();
+            }
+            return Ok(());
+        }
+
+        // Validate migration before transitioning to PREPARED. If keys were copied just
+        // now, every key of the source has been on the target. A full target evicts some
+        // of them again, so waiting until it has all at once could take forever.
+        let validation = if missing.is_empty() {
+            self.validate_migration(&record, accessor).await?
+        } else {
+            self.validate_target(&record, accessor, true).await?
+        };
 
         // Try to propose PREPARED through target shard's Raft
         let command = MigrationRaftCommand::Prepared {
@@ -2292,6 +2608,8 @@ impl SlotMigrator {
             proposed_at: now_ms(),
         };
 
+        // Before the outcome is known: the command may still be committed after an error
+        self.prepared_here.write().insert(slot_id);
         match self
             .propose_to_target_shard(command, record.to_shard, accessor)
             .await
@@ -2306,22 +2624,6 @@ impl SlotMigrator {
                     checksum = validation.checksum,
                     target_shard = record.to_shard,
                     "Migration PREPARED proposed via Raft"
-                );
-                Ok(())
-            }
-            Err(Error::Raft(RaftError::NotLeader { leader })) => {
-                // Fall back to local application when not leader.
-                // This is safe because:
-                // 1. Data has been validated (checksum, commit index verified)
-                // 2. No data deletion happens at Prepared phase (only at Completed)
-                // 3. Other nodes will sync via their own processing or Raft replication
-                // 4. This prevents migrations from getting stuck when owner != target leader
-                self.apply_prepared_to_local_state(slot_id, &validation);
-                tracing::info!(
-                    slot_id,
-                    target_shard = record.to_shard,
-                    leader = ?leader,
-                    "Migration PREPARED applied locally (not target shard leader)"
                 );
                 Ok(())
             }
@@ -2352,6 +2654,7 @@ impl SlotMigrator {
         let now = now_ms();
         let mut migrations = self.migrations.write();
         if let Some(record) = migrations.get_mut(&slot_id) {
+            self.prepared_here.write().insert(slot_id);
             record.set_phase(MigrationPhase::Prepared {
                 prepared_at: now,
                 target_commit_index: validation.raft_commit_index,
@@ -2378,11 +2681,109 @@ impl SlotMigrator {
         }
     }
 
+    /// Find the keys of a slot that the source shard has and the target does not.
+    async fn find_missing_keys<A: MigrationDataAccessor>(
+        &self,
+        record: &SlotMigrationRecord,
+        accessor: &Arc<A>,
+    ) -> Result<Vec<Vec<u8>>> {
+        let mut missing = Vec::new();
+        let mut cursor: Option<Vec<u8>> = None;
+        loop {
+            let (keys, next_cursor) = accessor
+                .scan_slot_keys(
+                    record.from_shard,
+                    record.slot_id,
+                    cursor.as_deref(),
+                    self.config.scan_batch_size,
+                )
+                .await?;
+            for key in keys {
+                // Skip keys that were deleted or expired since the scan
+                if !accessor.has_key(record.to_shard, &key).await?
+                    && accessor.has_key(record.from_shard, &key).await?
+                {
+                    missing.push(key);
+                }
+            }
+            match next_cursor {
+                Some(next) => cursor = Some(next),
+                None => return Ok(missing),
+            }
+        }
+    }
+
+    /// Take back copied entries that no longer match the source.
+    ///
+    /// A client deletes a key from the source first and then from the target. A copy
+    /// that was on its way at that time arrives after both deletes.
+    ///
+    /// Returns whether there were any.
+    async fn revoke_outdated_copies<A: MigrationDataAccessor>(
+        &self,
+        record: &SlotMigrationRecord,
+        accessor: &Arc<A>,
+    ) -> Result<bool> {
+        let imported = accessor
+            .imported_keys(record.to_shard, record.slot_id)
+            .await?;
+
+        let mut outdated = Vec::new();
+        for keys in imported.chunks(self.config.scan_batch_size.max(1)) {
+            let source = accessor.get_keys(record.from_shard, keys).await?;
+            let target = accessor.get_keys(record.to_shard, keys).await?;
+            for ((key, copied), (_, current)) in target.into_iter().zip(source) {
+                if copied.is_some() && copied != current {
+                    outdated.push(key);
+                }
+            }
+        }
+        if outdated.is_empty() {
+            return Ok(false);
+        }
+        // Ask after reading the source, which the next driver may have deleted
+        if !self.is_still_driver(record, accessor).await? {
+            return Ok(true);
+        }
+        // Or a previous driver, which had compared the copies with it before
+        let is_validated = accessor
+            .get_shard_raft_node(record.to_shard)
+            .and_then(|raft_node| {
+                let state_machine = raft_node.migration_state_machine();
+                state_machine.get_migration(record.slot_id)
+            })
+            .is_some_and(|current| current.is_validated);
+        if is_validated {
+            return Ok(false);
+        }
+
+        tracing::debug!(
+            slot_id = record.slot_id,
+            count = outdated.len(),
+            "Removing copied entries that changed on the source"
+        );
+        accessor.revoke_imports(record.to_shard, outdated).await?;
+        Ok(true)
+    }
+
     /// Three-layer validation before PREPARED state.
+    ///
+    /// Fails if the target lacks a key that the source has.
     pub(crate) async fn validate_migration<A: MigrationDataAccessor>(
         &self,
         record: &SlotMigrationRecord,
         accessor: &Arc<A>,
+    ) -> Result<ValidationResult> {
+        self.validate_target(record, accessor, false).await
+    }
+
+    /// Same as `validate_migration`, but the target may have evicted keys if
+    /// `may_have_evicted` is set.
+    async fn validate_target<A: MigrationDataAccessor>(
+        &self,
+        record: &SlotMigrationRecord,
+        accessor: &Arc<A>,
+        may_have_evicted: bool,
     ) -> Result<ValidationResult> {
         let slot_id = record.slot_id;
         let from_shard = record.from_shard;
@@ -2395,35 +2796,30 @@ impl SlotMigrator {
         let source_count = accessor.count_keys_in_slot(from_shard, slot_id).await?;
         let target_count = accessor.count_keys_in_slot(to_shard, slot_id).await?;
 
-        // Allow case where source is empty but target has data - this means the data
-        // was successfully transferred and source was cleaned up, we just need to finalize.
-        // This can happen in race conditions where multiple nodes process the same migration.
-        if source_count != target_count {
-            if source_count == 0 && target_count > 0 {
-                tracing::info!(
-                    slot_id,
-                    target_count,
-                    "Migration validation: source empty, target has data (already transferred)"
-                );
-            } else {
-                return Err(Error::MigrationValidationFailed(format!(
-                    "Key count mismatch: source={}, target={}",
-                    source_count, target_count
-                )));
-            }
-        }
-
         // Compute checksums for validation and return value
         let source_checksum = accessor.checksum_slot(from_shard, slot_id).await?;
         let target_checksum = accessor.checksum_slot(to_shard, slot_id).await?;
 
-        // Only compare checksums if source has data
-        // (if source=0, data was already transferred and source cleaned up)
-        if source_count > 0 && source_checksum != target_checksum {
-            return Err(Error::MigrationValidationFailed(format!(
-                "Checksum mismatch: source={:#x}, target={:#x}",
-                source_checksum, target_checksum
-            )));
+        // The two sides match exactly unless clients wrote to the slot during the
+        // migration. Those writes go to the target only, so it may hold more keys
+        // and newer values. Every key left on the source must be there, though.
+        if !may_have_evicted && (source_count != target_count || source_checksum != target_checksum)
+        {
+            let missing = self.find_missing_keys(record, accessor).await?;
+            if !missing.is_empty() {
+                return Err(Error::MigrationValidationFailed(format!(
+                    "Key count mismatch: source={}, target={}, missing={}",
+                    source_count,
+                    target_count,
+                    missing.len()
+                )));
+            }
+            tracing::debug!(
+                slot_id,
+                source_count,
+                target_count,
+                "Migration validation: target has all source keys and newer writes"
+            );
         }
 
         // Layer 3: Availability layer - sample read from follower (optional)
@@ -2490,43 +2886,23 @@ impl SlotMigrator {
             .cloned()
             .ok_or(Error::MigrationNotFound(slot_id as u32))?;
 
+        if !self.is_still_driver(&record, accessor).await? {
+            return Ok(()); // The next sync brings the news
+        }
+
         // Delete source data (safe because PREPARED is committed)
-        // In Multi-Raft with different leaders per shard, we might not be the source
-        // shard leader. If so, skip the delete - the source shard leader's cleanup
-        // process will handle orphaned data. The slot table has already been updated
-        // to route traffic to the target shard.
-        let source_deleted = match accessor.delete_slot_data(record.from_shard, slot_id).await {
-            Ok(()) => {
-                // Verify source is empty
-                let remaining = accessor
-                    .count_keys_in_slot(record.from_shard, slot_id)
-                    .await
-                    .unwrap_or(0);
-                if remaining > 0 {
-                    tracing::warn!(
-                        slot_id,
-                        remaining,
-                        from_shard = record.from_shard,
-                        "Source still has keys after deletion, will be cleaned up later"
-                    );
-                    false
-                } else {
-                    true
-                }
-            }
-            Err(Error::Raft(RaftError::NotLeader { leader })) => {
-                // Not the source shard leader - can't delete from source.
-                // This is expected in Multi-Raft with different leaders per shard.
-                // The data will be orphaned but harmless (slot routes to target now).
-                tracing::debug!(
-                    slot_id,
-                    from_shard = record.from_shard,
-                    source_leader = ?leader,
-                    "Cannot delete source data: not source shard leader, will be cleaned up by source leader"
-                );
-                false
-            }
-            Err(e) if e.is_retryable() => {
+        // The accessor forwards this if another node leads the source shard. If it
+        // keeps failing, complete anyway and delete the data later: the slot table
+        // already routes traffic to the target shard. An error from another node does
+        // not tell whether it is a transient one.
+        let can_retry = now_ms().saturating_sub(record.updated_at) < SOURCE_DELETE_PATIENCE_MS;
+        let epoch = self.slot_table.epoch().value();
+        let deleted = accessor
+            .delete_slot_data(record.from_shard, slot_id, epoch)
+            .await;
+        let source_deleted = match deleted {
+            Ok(()) => true,
+            Err(e) if can_retry && !matches!(e, Error::ShardNotFound(_)) => {
                 // Other transient error - skip for now, will retry later
                 tracing::debug!(
                     slot_id,
@@ -2537,7 +2913,6 @@ impl SlotMigrator {
                 return Ok(()); // Skip this iteration, retry later
             }
             Err(e) => {
-                // Permanent error - log but proceed with completion
                 tracing::warn!(
                     slot_id,
                     from_shard = record.from_shard,
@@ -2567,47 +2942,124 @@ impl SlotMigrator {
             "Source deletion status before proposing COMPLETED"
         );
 
-        // Try to propose COMPLETED through target shard's Raft
+        if let Err(e) = self.propose_completed(&record, accessor).await {
+            // Stay in PREPARED and try again. The other nodes only learn about the
+            // completion through Raft.
+            tracing::debug!(
+                slot_id,
+                target_shard = record.to_shard,
+                error = %e,
+                "Raft proposal failed for COMPLETED - will retry"
+            );
+            return Ok(());
+        }
+        if !source_deleted {
+            self.clean_up_source_later(&record, accessor);
+        }
+        self.complete_migration_local(slot_id, control_plane).await
+    }
+
+    /// Delete the data a completed migration leaves on the old shard in later
+    /// iterations.
+    ///
+    /// If it stayed, keys that are deleted from the new shard would be back once the
+    /// slot returns to the old one.
+    fn clean_up_source_later<A: MigrationDataAccessor>(
+        &self,
+        record: &SlotMigrationRecord,
+        accessor: &Arc<A>,
+    ) {
+        if !accessor.has_shard_raft() {
+            return; // Nothing tells the old shard's log if the slot has come back
+        }
+        let now = now_ms();
+        self.uncleaned_sources.write().insert(
+            (record.slot_id, record.from_shard),
+            UncleanedSource {
+                epoch: self.slot_table.epoch().value(),
+                next_attempt_at: now,
+                give_up_at: now + SOURCE_CLEANUP_TIMEOUT_MS,
+            },
+        );
+    }
+
+    /// Delete source data that `clean_up_source_later` has noted.
+    async fn clean_up_sources<A: MigrationDataAccessor>(&self, accessor: &Arc<A>) {
+        let now = now_ms();
+        let due: Vec<((SlotId, ShardId), UncleanedSource)> = self
+            .uncleaned_sources
+            .read()
+            .iter()
+            .filter(|(_, source)| source.next_attempt_at <= now)
+            .map(|(key, source)| (*key, *source))
+            .collect();
+
+        let mut failed_shards = HashSet::new();
+        for ((slot_id, shard_id), source) in due {
+            // The other slots of a shard would fail as well
+            if failed_shards.contains(&shard_id) {
+                continue;
+            }
+            let deleted = accessor
+                .delete_slot_data(shard_id, slot_id, source.epoch)
+                .await;
+            let mut uncleaned = self.uncleaned_sources.write();
+            match deleted {
+                Err(e) if !matches!(e, Error::ShardNotFound(_)) && now < source.give_up_at => {
+                    tracing::debug!(slot_id, shard_id, error = %e, "Failed to clean up source data");
+                    failed_shards.insert(shard_id);
+                    for ((_, id), source) in uncleaned.iter_mut() {
+                        if *id == shard_id {
+                            source.next_attempt_at = now_ms() + SOURCE_CLEANUP_INTERVAL_MS;
+                        }
+                    }
+                }
+                deleted => {
+                    if let Err(e) = deleted {
+                        tracing::warn!(slot_id, shard_id, error = %e, "Giving up on source data");
+                    }
+                    uncleaned.remove(&(slot_id, shard_id));
+                }
+            }
+        }
+    }
+
+    /// Propose COMPLETED through the target shard's Raft.
+    ///
+    /// Returns Ok if this node may complete the migration locally.
+    async fn propose_completed<A: MigrationDataAccessor>(
+        &self,
+        record: &SlotMigrationRecord,
+        accessor: &Arc<A>,
+    ) -> Result<()> {
         let command = MigrationRaftCommand::Completed {
             migration_id: record.id.clone(),
             proposed_at: now_ms(),
         };
-
         match self
             .propose_to_target_shard(command, record.to_shard, accessor)
             .await
         {
-            Ok(_) => {
+            Ok(()) => {
                 tracing::info!(
-                    slot_id,
+                    slot_id = record.slot_id,
                     target_shard = record.to_shard,
                     "Migration COMPLETED proposed via Raft"
                 );
-                // Also update local state and slot table
-                self.complete_migration_local(slot_id, control_plane).await
+                Ok(())
             }
-            Err(Error::Raft(RaftError::NotLeader { leader })) => {
+            // The data is safely replicated. A node that has the shard takes the
+            // migration over once it is stale, finds nothing left to copy and tells the
+            // others.
+            Err(Error::ShardNotFound(_)) => {
                 tracing::debug!(
-                    slot_id,
+                    slot_id = record.slot_id,
                     target_shard = record.to_shard,
-                    leader = ?leader,
-                    "Cannot propose COMPLETED: not target shard leader, falling back to local completion"
+                    "Cannot propose COMPLETED: no target shard here, completing locally"
                 );
-                // Fall back to local completion since data is already safely replicated
-                // (PREPARED phase guarantees data integrity). The slot table will be
-                // updated locally, and other nodes will sync via slot table sync.
-                // This handles unstable leadership scenarios during shard creation.
-                self.complete_migration_local(slot_id, control_plane).await
+                Ok(())
             }
-            Err(e) => {
-                // Fall back to local completion if Raft not available
-                tracing::debug!(
-                    slot_id,
-                    error = %e,
-                    "Raft proposal failed, falling back to local completion"
-                );
-                self.complete_migration_local(slot_id, control_plane).await
-            }
+            Err(e) => Err(e),
         }
     }
 
@@ -2623,6 +3075,8 @@ impl SlotMigrator {
         {
             let mut migrations = self.migrations.write();
             if let Some(record) = migrations.get_mut(&slot_id) {
+                self.prepared_here.write().remove(&slot_id);
+                self.note_completion(slot_id, record.to_shard, now);
                 // Capture keys_transferred from Streaming phase before overwriting
                 let keys_transferred = match &record.phase {
                     MigrationPhase::Streaming {
@@ -2743,6 +3197,7 @@ impl SlotMigrator {
 
             // Increment epoch for takeover
             record.increment_epoch();
+            self.prepared_here.write().remove(&slot_id);
 
             let new_epoch = record.id.epoch;
             let from_shard = record.from_shard;
@@ -2776,6 +3231,19 @@ impl SlotMigrator {
         }
     }
 
+    /// Check if this node leads the shard that a slot moves to.
+    fn leads_target<A: MigrationDataAccessor>(
+        record: &SlotMigrationRecord,
+        accessor: &Arc<A>,
+    ) -> bool {
+        // Ask Raft itself: `is_target_shard_leader` is true on every node that may try
+        // to claim
+        match accessor.get_shard_raft_node(record.to_shard) {
+            Some(raft_node) => raft_node.is_leader(),
+            None => accessor.is_target_shard_leader(record.to_shard),
+        }
+    }
+
     /// Process stale migration takeovers.
     ///
     /// Called periodically to check for and take over stuck migrations.
@@ -2786,9 +3254,9 @@ impl SlotMigrator {
 
         for slot_id in stale_slots {
             // Only take over if we're the TARGET shard leader
-            // (since target shard leader drives migrations in our pull model)
+            // (since target shard leader drives migrations in our pull model).
             if let Some(record) = self.get_migration(slot_id) {
-                if accessor.is_target_shard_leader(record.to_shard) {
+                if Self::leads_target(&record, accessor) {
                     if let Err(e) = self.takeover_stale_migration(slot_id) {
                         tracing::warn!(
                             slot_id,
@@ -2997,7 +3465,12 @@ impl MigrationDataAccessor for NoOpDataAccessor {
         Ok(())
     }
 
-    async fn delete_slot_data(&self, _shard_id: ShardId, _slot_id: SlotId) -> Result<()> {
+    async fn delete_slot_data(
+        &self,
+        _shard_id: ShardId,
+        _slot_id: SlotId,
+        _epoch: u64,
+    ) -> Result<()> {
         Ok(())
     }
 
@@ -3112,7 +3585,26 @@ impl ShardMigrationDataAccessor {
         crc16(key) % self.total_slots as u16
     }
 
-    /// Put a key-value pair with automatic leader forwarding.
+    /// Find the node that leads a shard, if it is known.
+    fn known_leader(&self, shard_id: ShardId) -> Option<NodeId> {
+        self.leader_tracker.get_leader(shard_id).or_else(|| {
+            self.shard_raft_manager
+                .read()
+                .as_ref()
+                .and_then(|m| m.get_shard(shard_id))
+                .and_then(|n| n.leader_id())
+        })
+    }
+
+    /// Find another node that holds a shard this node does not have.
+    fn remote_shard_node(&self, shard_id: ShardId) -> Result<NodeId> {
+        self.known_leader(shard_id)
+            .or_else(|| Some(self.get_shard_owner_node(shard_id)))
+            .filter(|node| *node != self.node_id && *node != 0)
+            .ok_or(Error::ShardNotFound(shard_id))
+    }
+
+    /// Run a write command with automatic leader forwarding.
     ///
     /// If this node is the shard leader, writes directly via Raft.
     /// If not leader, forwards to the actual leader (single hop, no recursion).
@@ -3120,64 +3612,104 @@ impl ShardMigrationDataAccessor {
     /// # Loop Prevention
     ///
     /// Migration only initiates forwards (never receives them). The receiving
-    /// leader executes the put directly via Raft. If the leader also fails
+    /// leader executes the command directly via Raft. If the leader also fails
     /// (rare race), the existing TTL mechanism prevents loops.
-    async fn put_with_forwarding(&self, shard_id: ShardId, key: &[u8], value: &[u8]) -> Result<()> {
+    async fn write_with_forwarding(&self, shard_id: ShardId, command: CacheCommand) -> Result<()> {
         let shard = self
             .router
             .get_shard(shard_id)
             .ok_or(Error::ShardNotFound(shard_id))?;
 
-        // Try local put first
-        match shard
-            .put(Bytes::copy_from_slice(key), Bytes::copy_from_slice(value))
+        // Try local write first
+        let leader = match shard.execute_write(command.clone()).await {
+            Err(Error::Raft(RaftError::NotLeader { leader })) => leader,
+            result => return result,
+        };
+
+        let leader_node = leader
+            .or_else(|| self.known_leader(shard_id))
+            .ok_or(Error::ShardLeaderUnknown(shard_id))?;
+        if leader_node == self.node_id {
+            // Leader is this node but we got NotLeader - race condition, return error
+            return Err(Error::Raft(RaftError::NotLeader { leader }));
+        }
+
+        // Forward to leader - single hop only (receiving node executes directly)
+        tracing::debug!(
+            node_id = self.node_id,
+            shard_id,
+            leader_node,
+            "Migration: forwarding write to shard leader"
+        );
+        self.forward_write(leader_node, shard_id, command).await
+    }
+
+    /// Run a write command on the shard a slot moves away from, which this node may not
+    /// have.
+    async fn write_to_source(&self, shard_id: ShardId, command: CacheCommand) -> Result<()> {
+        if self.router.get_shard(shard_id).is_some() {
+            return self.write_with_forwarding(shard_id, command).await;
+        }
+        let node = self.remote_shard_node(shard_id)?;
+        self.forward_write(node, shard_id, command).await
+    }
+
+    /// Run a write command on another node.
+    async fn forward_write(
+        &self,
+        node_id: NodeId,
+        shard_id: ShardId,
+        command: CacheCommand,
+    ) -> Result<()> {
+        let result = self
+            .shard_forwarder
+            .forward_to_node(node_id, shard_id, command)
+            .await?;
+
+        match result.slot_moved {
+            _ if result.success => Ok(()),
+            Some(epoch) => Err(Error::SlotMoved { epoch }),
+            None => Err(Error::RemoteError(
+                result.error.unwrap_or_else(|| "forward failed".into()),
+            )),
+        }
+    }
+
+    /// Run a batch of write commands on a shard.
+    async fn write_all(&self, shard_id: ShardId, commands: Vec<CacheCommand>) -> Result<()> {
+        stream::iter(commands)
+            .map(Ok)
+            .try_for_each_concurrent(CONCURRENT_KEY_WRITES, |command| {
+                self.write_with_forwarding(shard_id, command)
+            })
             .await
-        {
-            Ok(()) => Ok(()),
-            Err(Error::Raft(RaftError::NotLeader { leader })) => {
-                // Determine leader from multiple sources (in order of reliability)
-                let leader_node = leader
-                    .or_else(|| self.leader_tracker.get_leader(shard_id))
-                    .or_else(|| {
-                        self.shard_raft_manager
-                            .read()
-                            .as_ref()
-                            .and_then(|m| m.get_shard(shard_id))
-                            .and_then(|n| n.leader_id())
-                    });
+    }
 
-                match leader_node {
-                    Some(leader_node) if leader_node != self.node_id => {
-                        // Forward to leader - single hop only (receiving node executes directly)
-                        tracing::debug!(
-                            node_id = self.node_id,
-                            shard_id,
-                            leader_node,
-                            "Migration: forwarding PUT to shard leader"
-                        );
+    /// Read an entry with its expiration time from a shard.
+    ///
+    /// Reads directly from storage, bypassing the active check. This is
+    /// necessary for migration from removing/draining shards.
+    async fn read_entry(
+        &self,
+        shard_id: ShardId,
+        key: &[u8],
+    ) -> Result<Option<(Bytes, Option<u64>)>> {
+        if let Some(shard) = self.router.get_shard(shard_id) {
+            return Ok(shard.storage().get_with_expiration(key).await);
+        }
 
-                        let command = CacheCommand::put(key.to_vec(), value.to_vec());
-                        let result = self
-                            .shard_forwarder
-                            .forward_to_node(leader_node, shard_id, command)
-                            .await?;
-
-                        if result.success {
-                            Ok(())
-                        } else {
-                            Err(Error::RemoteError(
-                                result.error.unwrap_or_else(|| "forward failed".into()),
-                            ))
-                        }
-                    }
-                    Some(_) => {
-                        // Leader is this node but we got NotLeader - race condition, return error
-                        Err(Error::Raft(RaftError::NotLeader { leader }))
-                    }
-                    None => Err(Error::ShardLeaderUnknown(shard_id)),
-                }
-            }
-            Err(e) => Err(e),
+        // The response of a forwarded GET does not include the expiration time
+        let node = self.remote_shard_node(shard_id)?;
+        let result = self
+            .shard_forwarder
+            .forward_to_node(node, shard_id, CacheCommand::get(key.to_vec()))
+            .await?;
+        if result.success {
+            Ok(result.value.map(|value| (value, None)))
+        } else {
+            Err(Error::RemoteError(
+                result.error.unwrap_or_else(|| "forward failed".into()),
+            ))
         }
     }
 }
@@ -3210,18 +3742,8 @@ impl MigrationDataAccessor for ShardMigrationDataAccessor {
             ));
         }
 
-        // Shard not local - determine which node owns it and forward the scan
-        let owner_node = self.get_shard_owner_node(shard_id);
-
-        if owner_node == self.node_id {
-            // This shouldn't happen: we own the shard but can't find it locally
-            tracing::warn!(
-                shard_id,
-                node_id = self.node_id,
-                "Shard owned by this node but not found in router"
-            );
-            return Err(Error::ShardNotFound(shard_id));
-        }
+        // Shard not local - determine which node has it and forward the scan
+        let owner_node = self.remote_shard_node(shard_id)?;
 
         // Forward slot scan to the owner node via callback
         tracing::debug!(
@@ -3251,32 +3773,105 @@ impl MigrationDataAccessor for ShardMigrationDataAccessor {
         shard_id: ShardId,
         keys: &[Vec<u8>],
     ) -> Result<Vec<(Vec<u8>, Option<Bytes>)>> {
-        let shard = self
-            .router
-            .get_shard(shard_id)
-            .ok_or(Error::ShardNotFound(shard_id))?;
-
         let mut results = Vec::with_capacity(keys.len());
-
-        // Read directly from storage, bypassing the active check.
-        // This is necessary for migration from removing/draining shards.
-        let storage = shard.storage();
-
         for key in keys {
-            let value = storage.get(key).await;
-            results.push((key.clone(), value));
+            let entry = self.read_entry(shard_id, key).await?;
+            results.push((key.clone(), entry.map(|(value, _)| value)));
         }
 
         Ok(results)
     }
 
     async fn import_keys(&self, shard_id: ShardId, data: &[(Vec<u8>, Bytes)]) -> Result<()> {
-        // Import keys with automatic leader forwarding
-        for (key, value) in data {
-            self.put_with_forwarding(shard_id, key, value).await?;
+        let commands = data
+            .iter()
+            .map(|(key, value)| CacheCommand::Import {
+                key: key.clone(),
+                value: value.to_vec(),
+                expires_at_ms: None,
+            })
+            .collect();
+        self.write_all(shard_id, commands).await
+    }
+
+    async fn migrate_keys(
+        &self,
+        from_shard: ShardId,
+        to_shard: ShardId,
+        keys: &[Vec<u8>],
+    ) -> Result<u64> {
+        let mut commands = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some((value, expires_at_ms)) = self.read_entry(from_shard, key).await? {
+                commands.push(CacheCommand::Import {
+                    key: key.clone(),
+                    value: value.to_vec(),
+                    expires_at_ms,
+                });
+            }
         }
 
-        Ok(())
+        let copied = commands.len() as u64;
+        self.write_all(to_shard, commands).await?;
+        Ok(copied)
+    }
+
+    async fn wait_for_source_sync(&self, shard_id: ShardId) -> Result<()> {
+        let raft_node = self.get_shard_raft_node(shard_id);
+        let Some(raft_node) = raft_node else {
+            return Ok(());
+        };
+
+        match raft_node.raft_node().catch_up_with_leader().await {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                tracing::debug!(shard_id, error = %e, "Source shard is not in sync with its leader");
+                Err(Error::Timeout)
+            }
+        }
+    }
+
+    async fn hand_over_slot(
+        &self,
+        from_shard: ShardId,
+        to_shard: ShardId,
+        slot_id: SlotId,
+        epoch: u64,
+    ) -> Result<()> {
+        if !self.has_shard_raft() {
+            return Ok(());
+        }
+        let handover = SlotHandover {
+            slot_id,
+            total_slots: self.total_slots as u16,
+            epoch,
+        };
+        self.write_with_forwarding(to_shard, CacheCommand::AcquireSlot(handover))
+            .await?;
+        self.write_to_source(from_shard, CacheCommand::ReleaseSlot(handover))
+            .await
+    }
+
+    async fn imported_keys(&self, shard_id: ShardId, slot_id: SlotId) -> Result<Vec<Vec<u8>>> {
+        let shard = self
+            .router
+            .get_shard(shard_id)
+            .ok_or(Error::ShardNotFound(shard_id))?;
+        Ok(shard
+            .storage()
+            .imported_keys()
+            .iter()
+            .filter(|key| self.key_to_slot(key) == slot_id)
+            .map(|key| key.to_vec())
+            .collect())
+    }
+
+    async fn revoke_imports(&self, shard_id: ShardId, keys: Vec<Vec<u8>>) -> Result<()> {
+        let commands = keys
+            .into_iter()
+            .map(|key| CacheCommand::RevokeImport { key })
+            .collect();
+        self.write_all(shard_id, commands).await
     }
 
     async fn current_log_index(&self, shard_id: ShardId) -> Result<u64> {
@@ -3314,8 +3909,8 @@ impl MigrationDataAccessor for ShardMigrationDataAccessor {
             .get_shard(shard_id)
             .ok_or(Error::ShardNotFound(shard_id))?;
 
-        let value = shard.get(key).await;
-        Ok(value.is_some())
+        // Look at storage directly: a shard that is being removed is not active
+        Ok(shard.storage().contains(key))
     }
 
     async fn get_key(&self, shard_id: ShardId, key: &[u8]) -> Result<Option<Bytes>> {
@@ -3328,7 +3923,8 @@ impl MigrationDataAccessor for ShardMigrationDataAccessor {
     }
 
     async fn put_key(&self, shard_id: ShardId, key: &[u8], value: &[u8]) -> Result<()> {
-        self.put_with_forwarding(shard_id, key, value).await
+        self.write_with_forwarding(shard_id, CacheCommand::put(key.to_vec(), value.to_vec()))
+            .await
     }
 
     async fn get_shard_commit_index(&self, shard_id: ShardId) -> Result<u64> {
@@ -3400,31 +3996,14 @@ impl MigrationDataAccessor for ShardMigrationDataAccessor {
         Ok(1) // Default: single node
     }
 
-    async fn delete_slot_data(&self, shard_id: ShardId, slot_id: SlotId) -> Result<()> {
-        let shard = self
-            .router
-            .get_shard(shard_id)
-            .ok_or(Error::ShardNotFound(shard_id))?;
-
-        // Collect keys to delete (can't modify while iterating)
-        let storage = shard.storage();
-        let keys_to_delete: Vec<Bytes> = storage
-            .iter()
-            .filter_map(|(key_arc, _value)| {
-                if self.key_to_slot(&key_arc) == slot_id {
-                    Some((*key_arc).clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        // Delete collected keys
-        for key in keys_to_delete {
-            shard.delete(&key).await?;
-        }
-
-        Ok(())
+    async fn delete_slot_data(&self, shard_id: ShardId, slot_id: SlotId, epoch: u64) -> Result<()> {
+        let slot = SlotHandover {
+            slot_id,
+            total_slots: self.total_slots as u16,
+            epoch,
+        };
+        self.write_to_source(shard_id, CacheCommand::ClearReleasedSlot(slot))
+            .await
     }
 
     fn is_source_shard_leader(&self, from_shard: ShardId) -> bool {
@@ -3560,6 +4139,10 @@ impl MigrationDataAccessor for ShardMigrationDataAccessor {
         true
     }
 
+    fn has_shard_raft(&self) -> bool {
+        self.shard_raft_manager.read().is_some()
+    }
+
     fn get_shard_raft_node(&self, shard_id: ShardId) -> Option<Arc<ShardRaftNode>> {
         // Get ShardRaftNode from the shard Raft manager
         self.shard_raft_manager
@@ -3569,37 +4152,39 @@ impl MigrationDataAccessor for ShardMigrationDataAccessor {
     }
 
     fn gc_tombstoned_shard(&self, shard_id: ShardId) -> Result<()> {
+        // All slots were migrated away, so the shard should be empty. If it is not,
+        // this may be the only copy of the data, and reads still fall back to it.
+        if let Some(shard) = self.router.get_shard(shard_id) {
+            if shard.storage().iter().next().is_some() {
+                return Err(Error::Internal(format!(
+                    "shard {} still holds entries",
+                    shard_id
+                )));
+            }
+        }
+
         tracing::info!(shard_id, "Garbage collecting tombstoned shard");
 
-        // Unregister shard from router - this drops the Arc<Shard>
-        // When the last Arc reference is dropped, the shard's resources are cleaned up
-        if let Some(shard) = self.router.unregister_shard(shard_id) {
-            tracing::info!(shard_id, "Unregistered shard from router during GC");
-
-            // Clear any remaining data from the shard's storage
-            // This is a best-effort cleanup - the shard should already be empty
-            // since all slots were migrated away
-            let storage = shard.storage();
-            let entry_count = storage.entry_count();
-            if entry_count > 0 {
-                tracing::warn!(
-                    shard_id,
-                    entry_count,
-                    "Shard still has entries during GC, clearing"
-                );
-                storage.invalidate_all();
-            }
-        } else {
+        // Unregister shard from router
+        if self.router.unregister_shard(shard_id).is_none() {
             tracing::debug!(
                 shard_id,
                 "Shard not found in router during GC (already removed)"
             );
         }
 
-        // Note: The ShardRaftNode associated with this shard will be cleaned up
-        // when its Arc refcount reaches 0. The ShardRaftManager still holds a
-        // reference, but it will be removed when the shard Raft group is no
-        // longer needed (no more shards on this node referencing it).
+        // Stop the shard's Raft node. Its shutdown waits for pending work, so do
+        // not hold up the migration loop for it.
+        if let Some(manager) = self.shard_raft_manager.read().clone() {
+            tokio::spawn(async move {
+                match manager.remove_shard(shard_id).await {
+                    Ok(()) | Err(Error::ShardNotFound(_)) => {}
+                    Err(e) => {
+                        tracing::warn!(shard_id, error = %e, "Failed to stop shard Raft node");
+                    }
+                }
+            });
+        }
 
         Ok(())
     }
@@ -3612,9 +4197,15 @@ impl MigrationDataAccessor for ShardMigrationDataAccessor {
             let all_shards = manager.all_shards();
 
             for shard_raft in all_shards {
-                let state_machine = shard_raft.migration_state_machine();
-                let records = state_machine.all_migrations();
-                all_records.extend(records);
+                // Records created by a Claim do not name the shards. Each state
+                // machine only tracks migrations to its own shard.
+                let to_shard = shard_raft.shard_id();
+                let records = shard_raft.migration_state_machine().all_migrations();
+                all_records.extend(
+                    records
+                        .into_iter()
+                        .map(|record| SlotMigrationRecord { to_shard, ..record }),
+                );
             }
         }
 
@@ -4226,6 +4817,7 @@ mod tests {
             MigrationRaftCommand::Claim {
                 migration_id: MigrationId::new(42, 1),
                 leader_id: 1,
+                is_next_migration: false,
                 proposed_at: 1000,
             },
         );
@@ -4270,6 +4862,7 @@ mod tests {
             MigrationRaftCommand::Claim {
                 migration_id: MigrationId::new(42, 1),
                 leader_id: 1,
+                is_next_migration: false,
                 proposed_at: 1000,
             },
         );
@@ -4309,5 +4902,642 @@ mod tests {
         assert!(!result.consistent);
         assert_eq!(result.only_in_state_machine.len(), 1);
         assert_eq!(result.only_in_state_machine[0], 99);
+    }
+
+    // ==================== Real shards ====================
+
+    use crate::multiraft::shard::{Shard, ShardConfig, ShardState};
+    use crate::multiraft::shard_raft_manager::ShardRaftManagerBuilder;
+    use crate::multiraft::shard_transport::ShardTransportMultiplexer;
+
+    /// Two shards that share one slot, which moves from shard 0 to shard 1.
+    struct SlotMove {
+        migrator: SlotMigrator,
+        accessor: Arc<ShardMigrationDataAccessor>,
+        source: Arc<Shard>,
+        target: Arc<Shard>,
+        manager: Option<Arc<ShardRaftManager>>,
+    }
+
+    impl SlotMove {
+        async fn new(with_raft: bool) -> Self {
+            Self::with_capacity(with_raft, 100_000).await
+        }
+
+        async fn with_capacity(with_raft: bool, capacity: u64) -> Self {
+            let router = Arc::new(ShardRouter::with_defaults());
+            let manager = with_raft.then(|| {
+                let transport = Arc::new(ShardTransportMultiplexer::with_router(
+                    1,
+                    Arc::new(crate::network::NodeMessageRouter::with_defaults(1)),
+                ));
+                let manager = ShardRaftManagerBuilder::new(1, "127.0.0.1:0")
+                    .with_transport(transport)
+                    .with_config(crate::config::ShardRaftConfig::fast_for_tests())
+                    .build()
+                    .unwrap();
+                Arc::new(manager)
+            });
+
+            let mut shards = Vec::new();
+            for shard_id in 0..2 {
+                let config = ShardConfig::new(shard_id, 2).with_max_capacity(capacity);
+                let shard = Arc::new(Shard::new(config).await.unwrap());
+                shard.set_state(ShardState::Active);
+                if let Some(manager) = &manager {
+                    let storage = shard.storage().clone();
+                    let node = manager.create_shard(shard_id, vec![1], storage).await;
+                    shard.set_raft_node(node.unwrap());
+                }
+                router.register_shard(shard.clone());
+                shards.push(shard);
+            }
+            if let Some(manager) = &manager {
+                manager.start().await.unwrap();
+                while manager.stats().leader_shards < 2 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+
+            let slot_table = Arc::new(SlotTable::new(1, 1));
+            slot_table.reassign_slots(&[0], 1);
+            let accessor = ShardMigrationDataAccessor::new(
+                router,
+                1,
+                Arc::new(ShardForwarder::with_defaults(1)),
+                Arc::new(ShardLeaderTracker::new(1)),
+                Arc::new(RwLock::new(manager.clone())),
+            )
+            .with_total_slots(1);
+            Self {
+                migrator: SlotMigrator::with_node_id(1, slot_table),
+                accessor: Arc::new(accessor),
+                source: shards.remove(0),
+                target: shards.remove(0),
+                manager,
+            }
+        }
+
+        async fn write(&self, shard: &Shard, key: &str, value: &str) {
+            shard
+                .put(key.to_string().into(), value.to_string().into())
+                .await
+                .unwrap();
+        }
+
+        /// Deliver a copy the migration has read from the source at some time.
+        async fn import(&self, key: &str, value: &str) {
+            self.try_import(key, value).await.unwrap();
+        }
+
+        async fn try_import(&self, key: &str, value: &str) -> Result<()> {
+            let command = CacheCommand::Import {
+                key: key.into(),
+                value: value.into(),
+                expires_at_ms: None,
+            };
+            self.target.execute_write(command).await
+        }
+
+        /// Another node that knows about the move.
+        fn other_node(&self) -> SlotMigrator {
+            let slot_table = Arc::new(SlotTable::new(1, 1));
+            slot_table.reassign_slots(&[0], 1);
+            let migrator = SlotMigrator::with_node_id(2, slot_table);
+            migrator.sync_from_slot_table();
+            migrator
+        }
+
+        async fn migrate_until_phase(&self, migrator: &SlotMigrator, phase: &str) {
+            while !assert_migration_phase(migrator, 0, phase) {
+                migrator
+                    .process_migrations(&self.accessor, &None)
+                    .await
+                    .unwrap();
+            }
+        }
+
+        async fn migrate_until_prepared(&self) {
+            self.migrate_until_phase(&self.migrator, "Prepared").await;
+        }
+
+        async fn migrate(&self) {
+            self.migrate_with(&self.migrator).await;
+        }
+
+        async fn migrate_with(&self, migrator: &SlotMigrator) {
+            for _ in 0..50 {
+                migrator
+                    .process_migrations(&self.accessor, &None)
+                    .await
+                    .unwrap();
+                if migrator.slot_table.get_slot(0).state.is_imported() {
+                    return;
+                }
+            }
+            panic!("still {:?}", migrator.get_migration(0));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_outdated_copies_do_not_survive_a_migration() {
+        for with_raft in [false, true] {
+            let slot = SlotMove::new(with_raft).await;
+            slot.write(&slot.source, "unchanged", "v").await;
+
+            // Deleted by a client while the copy was on its way
+            slot.import("deleted", "v").await;
+            // Overwritten on the source after it was copied
+            slot.import("changed", "old").await;
+            slot.write(&slot.source, "changed", "new").await;
+            // Written by a client to the new owner, even with the same value
+            slot.import("rewritten", "v").await;
+            slot.write(&slot.target, "rewritten", "v").await;
+
+            slot.migrate().await;
+            let mut entries: Vec<_> = slot.target.storage().iter().collect();
+            entries.sort();
+            let entries: Vec<_> = entries
+                .iter()
+                .map(|(key, value)| (key.as_ref().as_ref(), value.as_ref()))
+                .collect();
+            let expected: Vec<(&[u8], &[u8])> = vec![
+                (b"changed", b"new"),
+                (b"rewritten", b"v"),
+                (b"unchanged", b"v"),
+            ];
+            assert_eq!(entries, expected);
+            assert_eq!(slot.source.storage().iter().count(), 0);
+            if let Some(manager) = slot.manager {
+                manager.shutdown().await.unwrap();
+            }
+        }
+    }
+
+    /// The node that moves a slot may not have heard yet that the slot has gone back to
+    /// its old shard, which takes writes again.
+    #[tokio::test]
+    async fn test_late_steps_do_not_touch_a_slot_that_has_moved_on() {
+        let slot = SlotMove::new(true).await;
+        slot.write(&slot.source, "k", "old").await;
+        slot.migrate().await;
+
+        let epoch = slot.migrator.slot_table.epoch().value();
+        let go_back = |epoch| slot.accessor.hand_over_slot(1, 0, 0, epoch);
+        go_back(epoch + 1).await.unwrap();
+        slot.write(&slot.source, "k", "new").await;
+
+        // The migration deletes the data it has copied, and delivers another copy
+        slot.accessor.delete_slot_data(0, 0, epoch).await.unwrap();
+        slot.target.delete(b"k").await.unwrap_err();
+        let imported = slot.try_import("k", "old").await;
+        assert!(matches!(imported, Err(Error::SlotMoved { .. })));
+        assert_eq!(slot.source.storage().get(b"k").await, Some("new".into()));
+        assert_eq!(slot.target.storage().get(b"k").await, None);
+
+        // The next migration must work all the same
+        slot.migrator.slot_table.advance_epoch_to(epoch + 2);
+        slot.migrator.slot_table.reassign_slots(&[0], 0);
+        slot.migrator.slot_table.mark_stable(0);
+        slot.migrator.slot_table.reassign_slots(&[0], 1);
+        slot.migrate().await;
+        assert_eq!(slot.source.storage().get(b"k").await, None);
+        assert_eq!(slot.target.storage().get(b"k").await, Some("new".into()));
+        slot.manager.unwrap().shutdown().await.unwrap();
+    }
+
+    /// The other nodes learn about a completion only from the target shard's Raft
+    /// group, also if there was nothing to copy.
+    #[tokio::test]
+    async fn test_skipped_migration_is_completed_in_raft() {
+        let slot = SlotMove::new(true).await;
+        slot.write(&slot.target, "k", "v").await;
+        slot.migrate().await;
+
+        let manager = slot.manager.unwrap();
+        let raft_node = manager.get_shard(1).unwrap();
+        let record = raft_node
+            .migration_state_machine()
+            .get_migration(0)
+            .unwrap();
+        assert!(record.phase.is_completed(), "{:?}", record.phase);
+        manager.shutdown().await.unwrap();
+    }
+
+    /// A node that does not lead the target shard cannot continue its migration. If
+    /// it moved on to a new epoch, it would ignore the completion of the current one.
+    #[tokio::test]
+    async fn test_only_the_leader_takes_over_a_stale_migration() {
+        let slot = SlotMove::new(true).await;
+        let make_stale = || {
+            slot.migrator.register_migration(0, 0, 1);
+            let mut migrations = slot.migrator.migrations_mut();
+            let record = migrations.get_mut(&0).unwrap();
+            record.phase = MigrationPhase::Scanning {
+                cursor: None,
+                keys_found: 0,
+            };
+            record.last_progress_at = 0;
+        };
+
+        make_stale();
+        slot.migrator.process_stale_migrations(&slot.accessor).await;
+        assert_eq!(slot.migrator.get_migration(0).unwrap().epoch(), 2);
+
+        // Without a quorum the node is not the leader
+        let manager = slot.manager.as_ref().unwrap();
+        manager.remove_shard(1).await.unwrap();
+        let storage = slot.target.storage().clone();
+        manager
+            .create_shard(1, vec![1, 2, 3], storage)
+            .await
+            .unwrap();
+        make_stale();
+        slot.migrator.process_stale_migrations(&slot.accessor).await;
+        assert_eq!(slot.migrator.get_migration(0).unwrap().epoch(), 1);
+        manager.shutdown().await.unwrap();
+    }
+
+    /// Only some of the waiting slots are claimed at a time. Those that this node cannot
+    /// claim must not keep the others from ever having their turn.
+    #[tokio::test]
+    async fn test_shard_without_a_leader_does_not_hold_up_the_others() {
+        let slot = SlotMove::new(true).await;
+        let manager = slot.manager.as_ref().unwrap();
+        let storage = slot.target.storage().clone();
+        // Without a quorum it has no leader
+        let voters = vec![1, 2, 3];
+        manager.create_shard(2, voters, storage).await.unwrap();
+
+        let slot_table = Arc::new(SlotTable::new(1, 500));
+        let (stuck, movable) = ((0..490).collect::<Vec<_>>(), 490..500);
+        slot_table.reassign_slots(&stuck, 2);
+        slot_table.reassign_slots(&movable.clone().collect::<Vec<_>>(), 1);
+        let migrator = SlotMigrator::with_node_id(1, slot_table.clone());
+        for _ in 0..20 {
+            let result = migrator.process_migrations(&slot.accessor, &None);
+            result.await.unwrap();
+        }
+        for slot_id in movable {
+            let state = slot_table.get_slot(slot_id).state;
+            assert!(state.is_imported(), "slot {slot_id} is {state:?}");
+        }
+        slot.manager.unwrap().shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn test_completion_of_an_older_epoch_counts() {
+        let migrator = create_test_migrator();
+        migrator.register_migration(5, 0, 1);
+        migrator.takeover_stale_migration(5).unwrap();
+        let local = migrator.get_migration(5).unwrap();
+        assert_eq!(local.epoch(), 2);
+
+        let mut raft_record = SlotMigrationRecord::new(5, 0, 1);
+        raft_record.set_phase(MigrationPhase::Claimed {
+            owner_node: 2,
+            claim_epoch: 1,
+            claimed_at: now_ms(),
+        });
+        assert!(migrator.is_outdated_raft_record(&raft_record, Some(&local)));
+        raft_record.set_phase(MigrationPhase::Completed {
+            completed_at: now_ms(),
+        });
+        assert!(!migrator.is_outdated_raft_record(&raft_record, Some(&local)));
+    }
+
+    /// The node that moves a slot can fail between deleting the source data and
+    /// completing the migration. The copies are the only data then.
+    #[tokio::test]
+    async fn test_takeover_after_the_source_is_deleted_keeps_the_data() {
+        let slot = SlotMove::new(true).await;
+        for i in 0..20 {
+            slot.write(&slot.source, &format!("k{i}"), "v").await;
+        }
+        slot.migrate_until_prepared().await;
+
+        let epoch = slot.migrator.slot_table.epoch().value();
+        slot.accessor.delete_slot_data(0, 0, epoch).await.unwrap();
+        assert_eq!(slot.source.storage().iter().count(), 0);
+        // All of it is one log entry, so there is no state in between
+        let raft_node = slot.source.raft_node().unwrap();
+        let applied = raft_node.applied_index();
+        slot.accessor.delete_slot_data(0, 0, epoch).await.unwrap();
+        assert_eq!(raft_node.applied_index(), applied + 1);
+
+        slot.migrator.takeover_stale_migration(0).unwrap();
+        slot.migrate().await;
+        assert_eq!(slot.target.storage().iter().count(), 20);
+        slot.manager.unwrap().shutdown().await.unwrap();
+    }
+
+    /// The old shard may have no leader when its data is to be deleted.
+    #[tokio::test]
+    async fn test_source_data_is_deleted_once_the_source_is_back() {
+        let slot = SlotMove::new(true).await;
+        slot.write(&slot.source, "k", "v").await;
+        slot.migrate_until_prepared().await;
+
+        let manager = slot.manager.as_ref().unwrap();
+        let restart_source = |voters: Vec<NodeId>| async {
+            manager.remove_shard(0).await.unwrap();
+            let storage = slot.source.storage().clone();
+            let node = manager.create_shard(0, voters, storage).await.unwrap();
+            slot.source.set_raft_node(node);
+        };
+        restart_source(vec![1, 2, 3]).await;
+        // The migrator has waited long enough
+        slot.migrator
+            .migrations_mut()
+            .get_mut(&0)
+            .unwrap()
+            .updated_at = 0;
+        slot.migrate().await;
+        assert!(slot.source.storage().contains(b"k"));
+
+        restart_source(vec![1]).await;
+        while !slot.source.is_raft_leader() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let cleaned = tokio::time::timeout(Duration::from_secs(10), async {
+            while slot.source.storage().contains(b"k") {
+                slot.migrator
+                    .process_migrations(&slot.accessor, &None)
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+        cleaned.await.expect("the source data should be deleted");
+        assert!(slot.migrator.uncleaned_sources.read().is_empty());
+        assert_eq!(slot.target.storage().get(b"k").await, Some("v".into()));
+        manager.shutdown().await.unwrap();
+    }
+
+    /// A node that was cut off or is slow can still believe that it moves a slot after
+    /// another one has taken over.
+    #[tokio::test]
+    async fn test_replaced_driver_does_not_cost_the_data() {
+        let start = || async {
+            let slot = SlotMove::new(true).await;
+            for i in 0..20 {
+                slot.write(&slot.source, &format!("k{i}"), "v").await;
+            }
+            slot
+        };
+
+        // It would delete the source while the next one compares its copies with that
+        let slot = start().await;
+        slot.migrate_until_prepared().await;
+        let next = slot.other_node();
+        next.takeover_stale_migration(0).unwrap();
+        slot.migrate_until_phase(&next, "CatchingUp").await;
+        slot.migrator
+            .transition_to_completed(0, &slot.accessor, &None)
+            .await
+            .unwrap();
+        assert_eq!(slot.source.storage().iter().count(), 20);
+        slot.migrate_with(&next).await;
+        assert_eq!(slot.source.storage().iter().count(), 0);
+        assert_eq!(slot.target.storage().iter().count(), 20);
+        slot.manager.unwrap().shutdown().await.unwrap();
+
+        // Its request to delete the source can also arrive only now
+        let slot = start().await;
+        slot.migrate_until_prepared().await;
+        let next = slot.other_node();
+        next.takeover_stale_migration(0).unwrap();
+        slot.migrate_until_phase(&next, "CatchingUp").await;
+        let epoch = slot.migrator.slot_table.epoch().value();
+        slot.accessor.delete_slot_data(0, 0, epoch).await.unwrap();
+        slot.migrate_with(&next).await;
+        assert_eq!(slot.target.storage().iter().count(), 20);
+        slot.manager.unwrap().shutdown().await.unwrap();
+
+        // It would compare its copies with a source that the next one has deleted
+        let slot = start().await;
+        slot.migrate_until_phase(&slot.migrator, "CatchingUp").await;
+        let next = slot.other_node();
+        next.takeover_stale_migration(0).unwrap();
+        slot.migrate_with(&next).await;
+        slot.migrator
+            .transition_to_prepared(0, &slot.accessor)
+            .await
+            .unwrap();
+        assert_eq!(slot.target.storage().iter().count(), 20);
+        slot.migrate().await;
+        slot.manager.unwrap().shutdown().await.unwrap();
+    }
+
+    /// The driver may complete a migration without having deleted the source, just before
+    /// another node takes it over. The source is deleted while that one looks at it then,
+    /// which must not count as if clients had deleted the keys.
+    #[tokio::test]
+    async fn test_takeover_during_the_completion_keeps_the_data() {
+        let slot = SlotMove::new(true).await;
+        for i in 0..20 {
+            slot.write(&slot.source, &format!("k{i}"), "v").await;
+        }
+        slot.migrate_until_prepared().await;
+        let next = slot.other_node();
+        next.takeover_stale_migration(0).unwrap();
+        let record = slot.migrator.get_migration(0).unwrap();
+        let completing = slot.migrator.propose_completed(&record, &slot.accessor);
+        completing.await.unwrap();
+
+        // It has not heard of the completion yet
+        let advancing = next.advance_migration(0, &slot.accessor, &None);
+        advancing.await.unwrap();
+        while !assert_migration_phase(&next, 0, "CatchingUp")
+            && !assert_migration_phase(&next, 0, "Completed")
+        {
+            let result = next.process_migrations(&slot.accessor, &None).await;
+            result.unwrap();
+        }
+        let epoch = slot.migrator.slot_table.epoch().value();
+        slot.accessor.delete_slot_data(0, 0, epoch).await.unwrap();
+        slot.migrate_with(&next).await;
+        assert_eq!(slot.target.storage().iter().count(), 20);
+        slot.manager.unwrap().shutdown().await.unwrap();
+    }
+
+    /// The driver may not have heard that the slot has left the new shard again, which
+    /// takes no copies any more. The source still has the only data then.
+    #[tokio::test]
+    async fn test_refused_copies_do_not_count_as_copied() {
+        let slot = SlotMove::new(true).await;
+        slot.write(&slot.source, "k", "v").await;
+        let released = CacheCommand::ReleaseSlot(SlotHandover {
+            slot_id: 0,
+            total_slots: 1,
+            epoch: slot.migrator.slot_table.epoch().value() + 1,
+        });
+        slot.target.execute_write(released).await.unwrap();
+
+        for _ in 0..20 {
+            let result = slot.migrator.process_migrations(&slot.accessor, &None);
+            result.await.unwrap();
+        }
+        assert_eq!(slot.source.storage().get(b"k").await, Some("v".into()));
+        assert!(slot.migrator.slot_table.get_slot(0).state.is_migrating());
+        slot.manager.unwrap().shutdown().await.unwrap();
+    }
+
+    /// The target shard remembers the epoch of the last migration that brought it the
+    /// slot. The next one starts to count anew, but the other nodes have to hear of it.
+    #[tokio::test]
+    async fn test_slot_can_come_again_after_a_takeover() {
+        let slot = SlotMove::new(true).await;
+        let other = slot.other_node();
+        let is_completed_on_other_node = || {
+            other.sync_from_raft_state_machines(&slot.accessor);
+            other.slot_table.get_slot(0).state.is_imported()
+        };
+        slot.write(&slot.source, "k1", "v").await;
+        slot.migrator.sync_from_slot_table();
+        slot.migrator.takeover_stale_migration(0).unwrap();
+        slot.migrate().await;
+        assert!(is_completed_on_other_node());
+
+        let epoch = slot.migrator.slot_table.epoch().value();
+        let go_back = slot.accessor.hand_over_slot(1, 0, 0, epoch + 1);
+        go_back.await.unwrap();
+        for migrator in [&slot.migrator, &other] {
+            migrator.slot_table.advance_epoch_to(epoch + 2);
+            migrator.slot_table.reassign_slots(&[0], 0);
+            migrator.slot_table.mark_stable(0);
+            migrator.slot_table.reassign_slots(&[0], 1);
+            migrator.sync_from_slot_table();
+        }
+        slot.write(&slot.source, "k2", "v").await;
+        // Completions are told apart by their time
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(!is_completed_on_other_node());
+        slot.migrate().await;
+        assert!(is_completed_on_other_node());
+        assert_eq!(slot.target.storage().get(b"k2").await, Some("v".into()));
+        slot.manager.unwrap().shutdown().await.unwrap();
+    }
+
+    /// A PREPARED can be committed although the node that proposed it got an error. That
+    /// node must go on, or the migration waits until another one takes it over.
+    #[tokio::test]
+    async fn test_driver_continues_after_an_unexpected_prepared() {
+        let slot = SlotMove::new(true).await;
+        slot.write(&slot.source, "k", "v").await;
+        slot.migrate_until_phase(&slot.migrator, "CatchingUp").await;
+
+        let raft_node = slot.target.raft_node().unwrap();
+        raft_node.raft_node().stop_accepting_proposals();
+        slot.migrator
+            .transition_to_prepared(0, &slot.accessor)
+            .await
+            .unwrap_err();
+        raft_node.raft_node().resume_accepting_proposals();
+        let command = MigrationRaftCommand::Prepared {
+            migration_id: slot.migrator.get_migration(0).unwrap().id,
+            target_commit_index: 0,
+            validation_checksum: 0,
+            proposed_at: now_ms(),
+        };
+        raft_node.propose_migration(command).await.unwrap();
+
+        slot.migrate().await;
+        assert_eq!(slot.target.storage().get(b"k").await, Some("v".into()));
+        slot.manager.unwrap().shutdown().await.unwrap();
+    }
+
+    /// The nodes tell the completion of a migration from that of an earlier one by its
+    /// time, and their clocks differ.
+    #[tokio::test]
+    async fn test_completion_by_a_node_whose_clock_is_ahead() {
+        let slot = SlotMove::new(true).await;
+        let other = slot.other_node();
+        let complete = |epoch, proposed_at| {
+            let raft_node = slot.target.raft_node().unwrap();
+            let migration_id = MigrationId::new(0, epoch);
+            async move {
+                for command in [
+                    MigrationRaftCommand::Claim {
+                        migration_id: migration_id.clone(),
+                        leader_id: 1,
+                        is_next_migration: true,
+                        proposed_at,
+                    },
+                    MigrationRaftCommand::Completed {
+                        migration_id,
+                        proposed_at,
+                    },
+                ] {
+                    raft_node.propose_migration(command).await.unwrap();
+                }
+            }
+        };
+        let move_again = || {
+            other.slot_table.reassign_slots(&[0], 0);
+            other.slot_table.mark_stable(0);
+            other.slot_table.reassign_slots(&[0], 1);
+            other.sync_from_slot_table();
+        };
+        let is_completed = || {
+            other.sync_from_raft_state_machines(&slot.accessor);
+            other.slot_table.get_slot(0).state.is_imported()
+        };
+
+        let ahead = now_ms() + 60_000;
+        complete(1, ahead).await;
+        assert!(is_completed());
+        move_again();
+        assert!(
+            !is_completed(),
+            "the last completion is not about this move"
+        );
+        complete(2, ahead + 1).await;
+        assert!(is_completed());
+
+        // The next migration can be over before this node hears of it
+        complete(3, ahead + 2).await;
+        assert!(is_completed());
+        move_again();
+        assert!(is_completed());
+        slot.manager.unwrap().shutdown().await.unwrap();
+    }
+
+    /// Caches are usually full. The target then evicts entries as soon as they are
+    /// copied, and never has all of them at once.
+    #[tokio::test]
+    async fn test_migration_into_a_full_shard_finishes() {
+        const CAPACITY: u64 = 200;
+        for with_raft in [false, true] {
+            let slot = SlotMove::with_capacity(with_raft, CAPACITY).await;
+            let target = slot.target.storage();
+            for i in 0..CAPACITY {
+                slot.write(&slot.source, &format!("source{i}"), "v").await;
+                slot.write(&slot.target, &format!("target{i}"), "v").await;
+            }
+            // Its own entries are in use, so it prefers them
+            let use_target = || async {
+                for i in 0..CAPACITY {
+                    target.get(format!("target{i}").as_bytes()).await;
+                }
+                target.run_pending_tasks().await;
+            };
+            for _ in 0..50 {
+                use_target().await;
+            }
+
+            let migrator = &slot.migrator;
+            for _ in 0..50 {
+                let result = migrator.process_migrations(&slot.accessor, &None).await;
+                result.unwrap();
+                use_target().await;
+            }
+            assert!(migrator.slot_table.get_slot(0).state.is_imported());
+            assert!(target.entry_count() <= CAPACITY);
+            assert_eq!(slot.source.storage().iter().count(), 0);
+            if let Some(manager) = slot.manager {
+                manager.shutdown().await.unwrap();
+            }
+        }
     }
 }

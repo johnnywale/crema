@@ -173,7 +173,7 @@ mod tests {
         }
 
         // Wait for leader elections
-        tokio::time::sleep(Duration::from_secs(4)).await;
+        crate::testing::wait_for_shard_leaders(&caches).await;
         caches
     }
 

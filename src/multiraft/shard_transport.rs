@@ -47,7 +47,7 @@ use raft::prelude::Message as RaftMessage;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 use super::shard::ShardId;
 
@@ -70,6 +70,9 @@ pub struct RaftShardMultiplexer {
 
     /// Message handlers for each shard (shard_id → sender).
     handlers: RwLock<HashMap<ShardId, mpsc::UnboundedSender<RaftMessage>>>,
+
+    /// Notified when a message for any shard arrives.
+    ready_notify: Arc<Notify>,
 }
 
 impl RaftShardMultiplexer {
@@ -78,7 +81,13 @@ impl RaftShardMultiplexer {
         Self {
             node_id,
             handlers: RwLock::new(HashMap::new()),
+            ready_notify: Arc::new(Notify::new()),
         }
+    }
+
+    /// Get the notifier that wakes a tick loop shared by all shards.
+    pub fn ready_notify(&self) -> &Arc<Notify> {
+        &self.ready_notify
     }
 
     /// Get this node's ID.
@@ -138,6 +147,7 @@ impl RaftShardMultiplexer {
                     shard_id
                 )));
             }
+            self.ready_notify.notify_one();
         } else {
             tracing::warn!(
                 node_id = self.node_id,
@@ -255,6 +265,11 @@ impl ShardTransportMultiplexer {
     /// Returns a receiver that will receive Raft messages for this shard.
     pub fn register_shard(&self, shard_id: ShardId) -> mpsc::UnboundedReceiver<RaftMessage> {
         self.multiplexer.register_shard(shard_id)
+    }
+
+    /// Get the notifier that wakes a tick loop shared by all shards.
+    pub fn ready_notify(&self) -> &Arc<Notify> {
+        self.multiplexer.ready_notify()
     }
 
     /// Unregister a shard's handler.
@@ -473,10 +488,12 @@ impl RaftMessageSender for ShardRaftTransport {
         })
     }
 
-    /// Remove a peer from the transport.
-    fn remove_peer(&self, id: NodeId) {
-        self.multiplexer.remove_peer(id);
-    }
+    /// Remove a peer from this shard's group.
+    ///
+    /// This keeps the connection, which is shared with every other shard: a peer
+    /// that leaves this group may still serve those. Use
+    /// `ShardTransportMultiplexer::remove_peer` when a node leaves the cluster.
+    fn remove_peer(&self, _id: NodeId) {}
 
     /// Get a peer's address.
     fn get_peer(&self, id: NodeId) -> Option<SocketAddr> {

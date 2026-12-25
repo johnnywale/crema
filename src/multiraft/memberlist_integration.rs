@@ -73,8 +73,13 @@ impl ShardLeaderTracker {
     /// Automatically increments the epoch counter.
     /// Returns the new epoch.
     pub fn set_local_leader(&self, shard_id: ShardId, leader_id: NodeId) -> u64 {
-        let epoch = self.local_epoch_counter.fetch_add(1, Ordering::SeqCst);
         let mut leaders = self.leaders.lock();
+        // Go past the epoch learned from gossip, or an older update could win later
+        if let Some(current) = leaders.get(&shard_id) {
+            self.local_epoch_counter
+                .fetch_max(current.epoch + 1, Ordering::SeqCst);
+        }
+        let epoch = self.local_epoch_counter.fetch_add(1, Ordering::SeqCst);
         leaders.insert(shard_id, ShardLeaderInfo::new(leader_id, epoch));
         tracing::debug!(
             shard_id = shard_id,

@@ -34,6 +34,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
 
+use crate::config::PeerManagementConfig;
 use crate::types::NodeId;
 
 /// Metadata for a node in the cluster.
@@ -407,6 +408,18 @@ pub trait ClusterDiscovery: Send + Sync {
         metadata: NodeMetadata,
     ) -> Result<(), ClusterDiscoveryError>;
 
+    /// How discovery events should change the Raft peers.
+    ///
+    /// By default they do not: membership changes stay a manual step.
+    fn peer_management(&self) -> PeerManagementConfig {
+        PeerManagementConfig {
+            auto_add_peers: false,
+            auto_remove_peers: false,
+            auto_add_voters: false,
+            auto_remove_voters: false,
+        }
+    }
+
     /// Check if discovery is actually doing something (vs NoOp).
     fn is_active(&self) -> bool {
         true
@@ -705,13 +718,7 @@ impl StaticClusterDiscovery {
         let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
         let registry = self.registry.clone();
         let event_tx = self.event_tx.clone();
-        let peers: Vec<_> = self
-            .config
-            .peers
-            .iter()
-            .filter(|(id, _)| *id != self.node_id)
-            .cloned()
-            .collect();
+        let node_id = self.node_id;
         let interval = self.config.health_check_interval;
         let timeout = self.config.health_check_timeout;
 
@@ -726,9 +733,17 @@ impl StaticClusterDiscovery {
                         break;
                     }
                     _ = interval_timer.tick() => {
+                        // Read the peers each time, because they can be added and
+                        // removed while this runs
+                        let mut peers = registry.all_addresses();
+                        peers.remove(&node_id);
+
                         for (peer_id, peer_addr) in &peers {
                             let was_healthy = registry.is_healthy(*peer_id);
                             let is_healthy = Self::check_health(*peer_addr, timeout).await;
+                            if !registry.contains(*peer_id) {
+                                continue; // Removed during the check
+                            }
 
                             if was_healthy && !is_healthy {
                                 // Node became unhealthy

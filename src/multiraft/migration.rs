@@ -346,31 +346,26 @@ impl TokenBucketRateLimiter {
     /// Returns `true` if tokens were acquired, `false` if not enough tokens available.
     pub fn try_acquire(&self, bytes: u64) -> bool {
         self.refill();
+        self.take_tokens(|current| current.checked_sub(bytes))
+    }
 
-        let current = self.tokens.load(Ordering::Acquire);
-        if current >= bytes {
-            // Try to atomically subtract tokens
-            match self.tokens.compare_exchange(
+    /// Atomically replace the token count with `remaining(current)`.
+    ///
+    /// Returns `false` and changes nothing if that is None.
+    fn take_tokens(&self, remaining: impl Fn(u64) -> Option<u64>) -> bool {
+        let mut current = self.tokens.load(Ordering::Acquire);
+        while let Some(new) = remaining(current) {
+            match self.tokens.compare_exchange_weak(
                 current,
-                current - bytes,
+                new,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => true,
-                Err(_) => {
-                    // Concurrent modification, retry once
-                    let new_current = self.tokens.load(Ordering::Acquire);
-                    if new_current >= bytes {
-                        self.tokens.fetch_sub(bytes, Ordering::AcqRel);
-                        true
-                    } else {
-                        false
-                    }
-                }
+                Ok(_) => return true,
+                Err(actual) => current = actual,
             }
-        } else {
-            false
         }
+        false
     }
 
     /// Acquire tokens, waiting if necessary.
@@ -385,6 +380,10 @@ impl TokenBucketRateLimiter {
     /// still rate-limiting larger requests.
     pub async fn acquire(&self, bytes: u64) -> Duration {
         let start = Instant::now();
+
+        // The bucket never holds more than its capacity. A larger request would
+        // wait forever, so it takes a full bucket instead.
+        let bytes = bytes.min(self.capacity);
 
         // Minimum sleep threshold - below this, allow burst instead of sleeping
         // Windows has ~15ms resolution, so sleeping for 1ms actually sleeps ~15ms
@@ -412,9 +411,9 @@ impl TokenBucketRateLimiter {
             // For very small waits, allow burst instead of sleeping
             // This prevents severe throughput throttling due to sleep resolution
             if wait_duration < MIN_SLEEP_THRESHOLD {
-                // Allow the request through by consuming tokens (may go negative briefly)
+                // Allow the request through by consuming the tokens that are left
                 // The bucket will recover naturally through refills
-                self.tokens.fetch_sub(bytes.min(current), Ordering::AcqRel);
+                self.take_tokens(|current| Some(current.saturating_sub(bytes)));
                 break;
             }
 
@@ -435,6 +434,9 @@ impl TokenBucketRateLimiter {
     ) -> std::result::Result<Duration, ()> {
         let start = Instant::now();
         let deadline = start + timeout;
+
+        // Same as in `acquire`: more than the capacity never becomes available
+        let bytes = bytes.min(self.capacity);
 
         // Fast path
         if self.try_acquire(bytes) {
@@ -1117,11 +1119,15 @@ impl ShardMigrationCoordinator {
                 .get_mut(&shard_id)
                 .ok_or(Error::MigrationNotFound(shard_id))?;
 
+            // Checkpoint each time the progress passes another interval. Batches
+            // rarely end exactly on one.
+            let interval = self.config.checkpoint_interval.max(1);
+            let intervals_before = migration.progress.transferred_entries / interval;
             migration.progress.update(entries, bytes, rate);
             migration.last_key = last_key;
 
             let should_checkpoint =
-                migration.progress.transferred_entries % self.config.checkpoint_interval == 0;
+                migration.progress.transferred_entries / interval > intervals_before;
 
             if should_checkpoint {
                 Some(migration.checkpoint())
@@ -1819,5 +1825,16 @@ mod tests {
         let migration = coordinator.complete_migration(0).await.unwrap();
         assert_eq!(migration.phase, MigrationPhase::Complete);
         assert!(!coordinator.is_migrating(0));
+    }
+
+    #[tokio::test]
+    async fn test_rate_limiter_request_above_capacity() {
+        let limiter = TokenBucketRateLimiter::new(1_000_000, Some(1_000));
+
+        // Must not wait forever for tokens the bucket cannot hold
+        tokio::time::timeout(Duration::from_secs(5), limiter.acquire(50_000))
+            .await
+            .expect("request above the capacity should complete");
+        assert!(limiter.tokens.load(Ordering::SeqCst) <= 1_000);
     }
 }

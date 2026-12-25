@@ -761,10 +761,14 @@ mod tests {
 
         let peer_configs = vec![(1, ports[0]), (2, ports[1]), (3, ports[2])];
 
-        // Start all three nodes
-        let config1 = cluster_node_config(1, ports[0], peer_configs.clone());
-        let config2 = cluster_node_config(2, ports[1], peer_configs.clone());
-        let config3 = cluster_node_config(3, ports[2], peer_configs.clone());
+        // Start all three nodes. With forwarding, a follower that knows the leader
+        // would pass the write on to it instead of failing.
+        let config1 =
+            cluster_node_config(1, ports[0], peer_configs.clone()).with_forwarding_enabled(false);
+        let config2 =
+            cluster_node_config(2, ports[1], peer_configs.clone()).with_forwarding_enabled(false);
+        let config3 =
+            cluster_node_config(3, ports[2], peer_configs.clone()).with_forwarding_enabled(false);
 
         let cache1 = DistributedCache::new(config1)
             .await

@@ -1,9 +1,12 @@
 //! State machine for applying committed Raft entries to the cache.
 
 use crate::cache::storage::CacheStorage;
-use crate::types::CacheCommand;
+use crate::types::{CacheCommand, NodeId, TopologyClaim};
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use parking_lot::RwLock;
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -16,6 +19,18 @@ use tracing::{debug, error};
 /// the migration command and applying it to the MigrationStateMachine.
 pub type MigrationCallback = Arc<dyn Fn(u64, u64, &[u8]) + Send + Sync>;
 
+/// Restores state from a snapshot, given its index, term and serialized state.
+pub type SnapshotRestoreFn = Box<dyn Fn(u64, u64, &[u8]) -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// Saves and restores state that is kept outside the cache but changed by the
+/// same Raft log, so that Raft snapshots can include it.
+pub struct SnapshotExtension {
+    /// Serialize the current state.
+    pub save: Box<dyn Fn() -> Vec<u8> + Send + Sync>,
+    /// Replace the state with the one from a snapshot at this index and term.
+    pub restore: SnapshotRestoreFn,
+}
+
 /// The cache state machine that applies committed Raft entries.
 ///
 /// CRITICAL: The apply method must be infallible. Pre-validate all commands
@@ -24,11 +39,9 @@ pub struct CacheStateMachine {
     /// The underlying cache storage.
     storage: Arc<CacheStorage>,
 
-    /// The last applied index.
-    applied_index: AtomicU64,
-
-    /// The last applied term.
-    applied_term: AtomicU64,
+    /// The last applied (index, term).
+    /// Kept together so a snapshot never pairs an index with another entry's term.
+    applied: RwLock<(u64, u64)>,
 
     /// Number of commands applied.
     commands_applied: AtomicU64,
@@ -40,6 +53,16 @@ pub struct CacheStateMachine {
     /// Optional callback for handling migration commands.
     /// When set, migration commands are forwarded to this callback instead of being dropped.
     migration_callback: RwLock<Option<MigrationCallback>>,
+
+    /// Optional state to include in Raft snapshots.
+    snapshot_extension: RwLock<Option<SnapshotExtension>>,
+
+    /// The claim for the latest topology epoch. Only used in the main Raft group.
+    topology_claim: RwLock<TopologyClaim>,
+
+    /// Addresses of the members that were added through the Raft log. A node that
+    /// gets a snapshot instead of the log learns them from there.
+    member_addrs: RwLock<BTreeMap<NodeId, SocketAddr>>,
 }
 
 impl CacheStateMachine {
@@ -47,11 +70,13 @@ impl CacheStateMachine {
     pub fn new(storage: Arc<CacheStorage>) -> Self {
         Self {
             storage,
-            applied_index: AtomicU64::new(0),
-            applied_term: AtomicU64::new(0),
+            applied: RwLock::new((0, 0)),
             commands_applied: AtomicU64::new(0),
             last_snapshot_index: AtomicU64::new(0),
             migration_callback: RwLock::new(None),
+            snapshot_extension: RwLock::new(None),
+            topology_claim: RwLock::new(TopologyClaim::default()),
+            member_addrs: RwLock::new(BTreeMap::new()),
         }
     }
 
@@ -64,13 +89,95 @@ impl CacheStateMachine {
         *self.migration_callback.write() = Some(callback);
     }
 
+    /// Set the state to include in Raft snapshots besides the cache entries.
+    pub fn set_snapshot_extension(&self, extension: SnapshotExtension) {
+        *self.snapshot_extension.write() = Some(extension);
+    }
+
+    /// Get the claim for the latest topology epoch.
+    pub fn topology_claim(&self) -> TopologyClaim {
+        *self.topology_claim.read()
+    }
+
+    /// Apply a claim for a topology epoch. The first claim of an epoch wins.
+    pub fn apply_topology_claim(&self, claim: TopologyClaim) {
+        let mut current = self.topology_claim.write();
+        if claim.epoch > current.epoch {
+            *current = claim;
+        }
+    }
+
+    /// Get the addresses of the members that were added through the Raft log.
+    pub fn member_addrs(&self) -> BTreeMap<NodeId, SocketAddr> {
+        self.member_addrs.read().clone()
+    }
+
+    /// Note the address of an added member, or forget it if the member was removed.
+    pub fn set_member_addr(&self, node_id: NodeId, addr: Option<SocketAddr>) {
+        let mut member_addrs = self.member_addrs.write();
+        match addr {
+            Some(addr) => member_addrs.insert(node_id, addr),
+            None => member_addrs.remove(&node_id),
+        };
+    }
+
+    /// Serialize the extra snapshot state. Empty if there is none.
+    ///
+    /// A shard's Raft group has an extension. The main group has topology claims and
+    /// the addresses of members, which the shards use as well.
+    pub fn save_snapshot_extension(&self) -> Vec<u8> {
+        if let Some(extension) = self.snapshot_extension.read().as_ref() {
+            return (extension.save)();
+        }
+        let state = (self.topology_claim(), self.member_addrs());
+        if state == Default::default() {
+            return Vec::new();
+        }
+        bincode::serialize(&state).unwrap_or_else(|e| {
+            error!(error = %e, "Failed to serialize the state of the main group");
+            Vec::new()
+        })
+    }
+
+    /// Restore the extra state of a snapshot. Call this after its entries are in
+    /// the cache.
+    pub async fn restore_snapshot_extension(&self, index: u64, term: u64, data: &[u8]) {
+        let restoring = self
+            .snapshot_extension
+            .read()
+            .as_ref()
+            .map(|extension| (extension.restore)(index, term, data));
+        match restoring {
+            Some(restoring) => restoring.await,
+            None => self.restore_main_group_state(data),
+        }
+    }
+
+    /// Restore the topology claim and the member addresses from the extra state of a
+    /// snapshot of the main group.
+    pub fn restore_main_group_state(&self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        match bincode::deserialize(data) {
+            Ok((claim, member_addrs)) => {
+                self.apply_topology_claim(claim);
+                *self.member_addrs.write() = member_addrs;
+            }
+            Err(e) => error!(error = %e, "Failed to restore the state of the main group"),
+        }
+    }
+
     /// Apply a committed entry to the state machine.
     ///
     /// This method MUST be infallible - it cannot fail after the entry
     /// has been committed by Raft. If something goes wrong, we log the
     /// error but continue.
-    pub async fn apply(&self, index: u64, term: u64, data: &[u8]) {
-        let current_applied = self.applied_index.load(Ordering::SeqCst);
+    ///
+    /// Returns the topology epoch at which the key's slot was given to another shard,
+    /// if it was. A Put or Import has no effect then.
+    pub async fn apply(&self, index: u64, term: u64, data: &[u8]) -> Option<u64> {
+        let current_applied = self.applied_index();
 
         // Skip if already applied (idempotency)
         if index <= current_applied {
@@ -79,13 +186,13 @@ impl CacheStateMachine {
                 current_applied,
                 "STATE_MACHINE: Skipping already applied entry (index <= applied_index)"
             );
-            return;
+            return None;
         }
 
         // Empty data means a noop entry (e.g., for leader election)
         if data.is_empty() {
             self.update_applied(index, term);
-            return;
+            return None;
         }
 
         // In multi-raft mode, migration commands are tagged with 0x02 prefix.
@@ -117,7 +224,7 @@ impl CacheStateMachine {
                 );
             }
             self.update_applied(index, term);
-            return;
+            return None;
         }
 
         // Deserialize command
@@ -127,12 +234,37 @@ impl CacheStateMachine {
                 // Log error but don't fail - entry is already committed
                 error!(index, error = %e, "Failed to deserialize command");
                 self.update_applied(index, term);
-                return;
+                return None;
             }
+        };
+
+        let slot_moved = match &command {
+            CacheCommand::Put { key, .. }
+            | CacheCommand::Import { key, .. }
+            | CacheCommand::Delete { key } => self.storage.slot_released_at(key),
+            _ => None,
         };
 
         // Apply the command
         match command {
+            // The migration may already have copied the slot
+            CacheCommand::Put { .. } if slot_moved.is_some() => {
+                debug!(index, "STATE_MACHINE: Skipping PUT, its slot has moved");
+            }
+
+            // Left over from a migration that brought the slot here before. A client
+            // may have deleted the key since.
+            CacheCommand::Import { .. } if slot_moved.is_some() => {
+                debug!(index, "STATE_MACHINE: Skipping IMPORT, its slot has moved");
+            }
+
+            CacheCommand::ReleaseSlot(handover) => {
+                self.storage.record_handover(handover, true).await;
+            }
+            CacheCommand::AcquireSlot(handover) => {
+                self.storage.record_handover(handover, false).await;
+            }
+
             CacheCommand::Put {
                 key,
                 value,
@@ -177,10 +309,13 @@ impl CacheStateMachine {
                             "STATE_MACHINE: PUT applied with TTL"
                         );
                     } else {
-                        // Entry has already expired, skip insertion
+                        // Entry has already expired. It still replaces any older
+                        // value, so remove the key: replicas that applied this
+                        // entry in time no longer hold the old value either.
+                        self.storage.invalidate(&key).await;
                         debug!(
                             raft_index = index,
-                            "STATE_MACHINE: Skipping expired PUT entry (expired {}ms ago)",
+                            "STATE_MACHINE: PUT already expired, removed key (expired {}ms ago)",
                             now_ms - expires_at_ms
                         );
                     }
@@ -222,6 +357,40 @@ impl CacheStateMachine {
                 );
             }
 
+            CacheCommand::Import {
+                key,
+                value,
+                expires_at_ms,
+            } => {
+                self.storage
+                    .import(Bytes::from(key), Bytes::from(value), expires_at_ms)
+                    .await;
+                debug!(raft_index = index, "STATE_MACHINE: IMPORT applied");
+            }
+
+            CacheCommand::DeleteReleased { key, epoch } => {
+                let released_at = self.storage.slot_released_at(&key);
+                if released_at.is_some_and(|released_at| released_at <= epoch) {
+                    self.storage.invalidate(&key).await;
+                }
+                debug!(raft_index = index, "STATE_MACHINE: DELETE_RELEASED applied");
+            }
+
+            CacheCommand::ClearReleasedSlot(slot) => {
+                self.storage.clear_released_slot(slot).await;
+                debug!(
+                    raft_index = index,
+                    "STATE_MACHINE: CLEAR_RELEASED_SLOT applied"
+                );
+            }
+
+            CacheCommand::RevokeImport { key } => {
+                self.storage.revoke_import(&key).await;
+                debug!(raft_index = index, "STATE_MACHINE: REVOKE_IMPORT applied");
+            }
+
+            CacheCommand::ClaimTopologyEpoch(claim) => self.apply_topology_claim(claim),
+
             CacheCommand::Get { key: _ } => {
                 // Get is a read-only operation used for cross-shard forwarding.
                 // It should never be proposed through Raft; if it appears here,
@@ -236,6 +405,7 @@ impl CacheStateMachine {
 
         self.update_applied(index, term);
         self.commands_applied.fetch_add(1, Ordering::Relaxed);
+        slot_moved
     }
 
     /// Apply multiple entries in order.
@@ -246,8 +416,7 @@ impl CacheStateMachine {
     }
 
     fn update_applied(&self, index: u64, term: u64) {
-        self.applied_index.store(index, Ordering::SeqCst);
-        self.applied_term.store(term, Ordering::SeqCst);
+        *self.applied.write() = (index, term);
     }
 
     /// Set the applied state for recovery from snapshot.
@@ -256,10 +425,7 @@ impl CacheStateMachine {
     /// the state machine's applied_index matches the snapshot's Raft index.
     /// This prevents re-applying entries that were already included in the snapshot.
     pub fn set_recovered_state(&self, index: u64, term: u64) {
-        let old_index = self.applied_index.load(Ordering::SeqCst);
-        let old_term = self.applied_term.load(Ordering::SeqCst);
-        self.applied_index.store(index, Ordering::SeqCst);
-        self.applied_term.store(term, Ordering::SeqCst);
+        let (old_index, old_term) = std::mem::replace(&mut *self.applied.write(), (index, term));
         debug!(
             old_index,
             old_term,
@@ -271,12 +437,17 @@ impl CacheStateMachine {
 
     /// Get the last applied index.
     pub fn applied_index(&self) -> u64 {
-        self.applied_index.load(Ordering::SeqCst)
+        self.applied.read().0
     }
 
     /// Get the last applied term.
     pub fn applied_term(&self) -> u64 {
-        self.applied_term.load(Ordering::SeqCst)
+        self.applied.read().1
+    }
+
+    /// Get the index and term of the last applied entry.
+    pub fn applied_state(&self) -> (u64, u64) {
+        *self.applied.read()
     }
 
     /// Get the number of commands applied.
@@ -315,6 +486,7 @@ impl std::fmt::Debug for CacheStateMachine {
 mod tests {
     use super::*;
     use crate::config::CacheConfig;
+    use crate::types::SlotHandover;
 
     fn create_state_machine() -> CacheStateMachine {
         let config = CacheConfig::default();
@@ -519,6 +691,155 @@ mod tests {
                 Some(Bytes::from(expected)),
                 "Entry {} should still exist after migration commands",
                 i
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_apply_import_keeps_newer_value() {
+        let sm = create_state_machine();
+        let import = |key: &[u8]| CacheCommand::Import {
+            key: key.to_vec(),
+            value: b"migrated".to_vec(),
+            expires_at_ms: None,
+        };
+
+        // A client wrote key1 while its slot was migrating
+        let put = CacheCommand::put(b"key1".to_vec(), b"client".to_vec());
+        sm.apply(1, 1, &put.to_bytes().unwrap()).await;
+        sm.apply(2, 1, &import(b"key1").to_bytes().unwrap()).await;
+        sm.apply(3, 1, &import(b"key2").to_bytes().unwrap()).await;
+
+        let storage = sm.storage();
+        assert_eq!(storage.get(b"key1").await, Some(Bytes::from("client")));
+        assert_eq!(storage.get(b"key2").await, Some(Bytes::from("migrated")));
+    }
+
+    /// Two nodes may claim the same epoch. Every replica must pick the same one,
+    /// also after it got the state from a snapshot.
+    #[tokio::test]
+    async fn test_first_claim_of_a_topology_epoch_wins() {
+        fn new_state_machine() -> CacheStateMachine {
+            CacheStateMachine::new(Arc::new(CacheStorage::new(&CacheConfig::default())))
+        }
+        fn claim(epoch: u64, node_id: u64) -> (TopologyClaim, Vec<u8>) {
+            let claim = TopologyClaim {
+                epoch,
+                node_id,
+                nonce: node_id,
+            };
+            let data = CacheCommand::ClaimTopologyEpoch(claim).to_bytes().unwrap();
+            (claim, data)
+        }
+
+        let sm = new_state_machine();
+        let (winner, winner_data) = claim(2, 1);
+        let (_, loser_data) = claim(2, 3);
+        sm.apply(1, 1, &winner_data).await;
+        sm.apply(2, 1, &loser_data).await;
+        assert_eq!(sm.topology_claim(), winner);
+
+        let restored = new_state_machine();
+        restored
+            .restore_snapshot_extension(1, 1, &sm.save_snapshot_extension())
+            .await;
+        restored.set_recovered_state(1, 1);
+        restored.apply(2, 1, &loser_data).await;
+        assert_eq!(restored.topology_claim(), winner);
+    }
+
+    /// A shard takes no more writes for a slot it has released, until it acquires the
+    /// slot again.
+    #[tokio::test]
+    async fn test_released_slot_takes_no_writes() {
+        let storage = Arc::new(CacheStorage::new(&CacheConfig::default()));
+        let sm = CacheStateMachine::new(storage.clone());
+        let handover = |epoch| SlotHandover {
+            slot_id: 0,
+            total_slots: 1,
+            epoch,
+        };
+        let commands = [
+            (CacheCommand::put("a", "1"), None),
+            (CacheCommand::ReleaseSlot(handover(5)), None),
+            (CacheCommand::put("a", "2"), Some(5)),
+            (CacheCommand::put("b", "2"), Some(5)),
+            // Late, so it does not count
+            (CacheCommand::AcquireSlot(handover(4)), None),
+            (CacheCommand::put("b", "3"), Some(5)),
+            (CacheCommand::delete("a"), Some(5)),
+            (
+                CacheCommand::Import {
+                    key: "a".into(),
+                    value: "1".into(),
+                    expires_at_ms: None,
+                },
+                Some(5),
+            ),
+            (CacheCommand::AcquireSlot(handover(6)), None),
+            (CacheCommand::put("c", "4"), None),
+            (CacheCommand::ReleaseSlot(handover(5)), None),
+            (CacheCommand::put("d", "5"), None),
+        ];
+        for ((command, slot_moved), index) in commands.into_iter().zip(1..) {
+            let data = command.to_bytes().unwrap();
+            assert_eq!(sm.apply(index, 1, &data).await, slot_moved, "{command:?}");
+        }
+        assert!(!storage.contains(b"a"));
+        assert!(!storage.contains(b"b"));
+        assert!(storage.contains(b"c"));
+        assert!(storage.contains(b"d"));
+    }
+
+    /// What a shard still holds when it gets a slot back may be outdated. The entries
+    /// the migration brings back win, but not over new writes.
+    #[tokio::test]
+    async fn test_leftovers_give_way_to_the_entries_brought_back() {
+        let storage = Arc::new(CacheStorage::new(&CacheConfig::default()));
+        let sm = CacheStateMachine::new(storage.clone());
+        let handover = |epoch| SlotHandover {
+            slot_id: 0,
+            total_slots: 1,
+            epoch,
+        };
+        let import = |key: &str, value: &str| CacheCommand::Import {
+            key: key.into(),
+            value: value.into(),
+            expires_at_ms: None,
+        };
+        let commands = [
+            CacheCommand::put("changed", "old"),
+            CacheCommand::put("rewritten", "old"),
+            import("not copied yet", "old"),
+            CacheCommand::ReleaseSlot(handover(5)),
+            CacheCommand::AcquireSlot(handover(6)),
+            CacheCommand::put("rewritten", "newest"),
+            import("changed", "new"),
+            import("rewritten", "new"),
+            // Only the first copy counts
+            import("changed", "late"),
+            // It is not a copy the current migration made
+            CacheCommand::RevokeImport {
+                key: "not copied yet".into(),
+            },
+            // The slot is not released any more
+            CacheCommand::DeleteReleased {
+                key: "rewritten".into(),
+                epoch: 5,
+            },
+        ];
+        for (command, index) in commands.into_iter().zip(1..) {
+            sm.apply(index, 1, &command.to_bytes().unwrap()).await;
+        }
+        for (key, value) in [
+            ("changed", "new"),
+            ("rewritten", "newest"),
+            ("not copied yet", "old"),
+        ] {
+            assert_eq!(
+                storage.get(key.as_bytes()).await,
+                Some(value.into()),
+                "{key}"
             );
         }
     }

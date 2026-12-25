@@ -36,7 +36,7 @@ impl DashboardServer {
             );
             Box::new(e) as Box<dyn std::error::Error + Send + Sync>
         })?;
-        let router = build_router(self.cache.clone());
+        let router = build_router(self.cache.clone(), &self.config);
 
         info!("Starting dashboard server on http://{}", addr);
 

@@ -138,6 +138,14 @@ impl ControlPlaneConfig {
     }
 }
 
+/// Current time in milliseconds since Unix epoch.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// Slot control plane for managing shard lifecycles.
 ///
 /// The control plane is responsible for:
@@ -169,6 +177,10 @@ pub struct SlotControlPlane {
     /// Local sequence counter for shard IDs.
     /// Combined with node_id to produce globally unique shard IDs.
     local_shard_sequence: RwLock<u32>,
+
+    /// Lowest sequence number for a shard added in the first epoch.
+    /// See `reserve_shard_id`.
+    first_shard_sequence: u32,
 }
 
 impl SlotControlPlane {
@@ -205,6 +217,7 @@ impl SlotControlPlane {
             shard_states: RwLock::new(shard_states),
             config,
             local_shard_sequence: RwLock::new(local_sequence),
+            first_shard_sequence: local_sequence,
         }
     }
 
@@ -291,6 +304,7 @@ impl SlotControlPlane {
             shard_states: RwLock::new(snapshot.shard_states),
             config,
             local_shard_sequence: RwLock::new(local_sequence),
+            first_shard_sequence: 0, // The snapshot has the shards themselves
         }
     }
 
@@ -354,8 +368,38 @@ impl SlotControlPlane {
     ///
     /// Returns the new shard ID and the slot reassignment plan.
     pub fn add_shard(&self) -> Result<AddShardResult> {
-        // Generate globally unique shard ID using node_id + local sequence
-        let new_shard_id = self.generate_shard_id();
+        self.add_shard_with_id(self.reserve_shard_id())
+    }
+
+    /// Reserve a globally unique shard ID (node_id + local sequence).
+    ///
+    /// Use this to create the shard before `add_shard_with_id` routes slots to it.
+    ///
+    /// The sequence starts over when a node restarts. Other nodes may still have the
+    /// shards it added before, even removed ones, so those IDs must not come back.
+    /// Each of these shards has advanced the topology epoch, which the restarted node
+    /// has taken over from its peers.
+    pub fn reserve_shard_id(&self) -> ShardId {
+        let past_changes = self.slot_table.epoch().value().saturating_sub(1) as u32;
+        {
+            let mut sequence = self.local_shard_sequence.write();
+            *sequence = (*sequence).max(self.first_shard_sequence.saturating_add(past_changes));
+        }
+        loop {
+            let shard_id = self.generate_shard_id();
+            if !self.shard_states.read().contains_key(&shard_id) {
+                return shard_id;
+            }
+        }
+    }
+
+    /// Add a shard under an ID from `reserve_shard_id`.
+    ///
+    /// See `add_shard`.
+    pub fn add_shard_with_id(&self, new_shard_id: ShardId) -> Result<AddShardResult> {
+        // Hold this from the plan to its application. Otherwise two shards added at
+        // the same time could be given the same slots.
+        let mut states = self.shard_states.write();
 
         // Compute rebalance plan
         let slots_to_move = self
@@ -372,7 +416,6 @@ impl SlotControlPlane {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
 
-        let mut states = self.shard_states.write();
         states.insert(
             new_shard_id,
             ShardControlInfo {
@@ -458,27 +501,7 @@ impl SlotControlPlane {
     /// - Removing the shard would leave no active shards
     pub fn remove_shard(&self, shard_id: ShardId) -> Result<RemoveShardResult> {
         let mut states = self.shard_states.write();
-
-        // Validate shard exists and is active
-        let info = states
-            .get(&shard_id)
-            .ok_or(Error::ShardNotFound(shard_id))?;
-
-        if !info.state.is_active() {
-            return Err(Error::ShardNotActive(shard_id));
-        }
-
-        // Check we'd have at least one active shard remaining
-        let active_shards: Vec<ShardId> = states
-            .iter()
-            .filter(|(id, info)| info.state.is_active() && **id != shard_id)
-            .map(|(id, _)| *id)
-            .collect();
-        if active_shards.is_empty() {
-            return Err(Error::Internal(
-                "Cannot remove the last active shard".to_string(),
-            ));
-        }
+        let active_shards = Self::shards_taking_over(&states, shard_id)?;
 
         // Compute drain plan - only distribute to ACTIVE shards
         let drain_plan = self
@@ -511,7 +534,8 @@ impl SlotControlPlane {
 
         if let Some(info) = states.get_mut(&shard_id) {
             info.state = ShardState::Draining {
-                slots_remaining: total_slots,
+                // Includes slots that were already moving away before
+                slots_remaining: self.slot_table.slots_remaining_on_shard(shard_id),
                 started_at_ms: now_ms,
             };
             info.slot_count = 0;
@@ -530,6 +554,90 @@ impl SlotControlPlane {
             new_epoch: all_reassignments.new_epoch,
             reassignments: drain_plan,
         })
+    }
+
+    /// The shards that can take over the slots of a shard to be removed.
+    ///
+    /// Fails if the shard cannot be removed.
+    fn shards_taking_over(
+        states: &HashMap<ShardId, ShardControlInfo>,
+        shard_id: ShardId,
+    ) -> Result<Vec<ShardId>> {
+        // Validate shard exists and is active
+        let info = states
+            .get(&shard_id)
+            .ok_or(Error::ShardNotFound(shard_id))?;
+        if !info.state.is_active() {
+            return Err(Error::ShardNotActive(shard_id));
+        }
+
+        // Check we'd have at least one active shard remaining
+        let active_shards: Vec<ShardId> = states
+            .iter()
+            .filter(|(id, info)| info.state.is_active() && **id != shard_id)
+            .map(|(id, _)| *id)
+            .collect();
+        if active_shards.is_empty() {
+            return Err(Error::Internal(
+                "Cannot remove the last active shard".to_string(),
+            ));
+        }
+        Ok(active_shards)
+    }
+
+    /// Check if a shard can be drained now.
+    ///
+    /// Returns false while it is still receiving data from another shard that is
+    /// being removed. Fails if the shard cannot be removed at all.
+    pub fn is_ready_to_drain(&self, shard_id: ShardId) -> Result<bool> {
+        let states = self.shard_states.read();
+        let active_shards = Self::shards_taking_over(&states, shard_id)?;
+        Ok(!self
+            .slot_table
+            .has_stranded_incoming_slots(shard_id, |from| active_shards.contains(&from)))
+    }
+
+    /// Mark a shard as draining after another node started its removal.
+    pub fn mark_draining(&self, shard_id: ShardId) {
+        let slots_remaining = self.slot_table.slots_remaining_on_shard(shard_id);
+
+        if let Some(info) = self.shard_states.write().get_mut(&shard_id) {
+            if info.state.is_active() {
+                info.state = ShardState::Draining {
+                    slots_remaining,
+                    started_at_ms: now_ms(),
+                };
+                info.slot_count = 0;
+            }
+        }
+    }
+
+    /// Bring draining progress in line with the slot table.
+    ///
+    /// Every node learns about finished slot migrations through its slot table,
+    /// including the nodes that did not drive them. A shard without slots has
+    /// nothing to migrate and completes here right away.
+    pub fn refresh_draining_shards(&self) {
+        for (shard_id, info) in self.shard_states.write().iter_mut() {
+            let ShardState::Draining {
+                slots_remaining,
+                started_at_ms,
+            } = &mut info.state
+            else {
+                continue;
+            };
+
+            *slots_remaining = self.slot_table.slots_remaining_on_shard(*shard_id);
+            if *slots_remaining == 0 {
+                let now = now_ms();
+                tracing::info!(
+                    shard_id,
+                    drain_duration_ms = now.saturating_sub(*started_at_ms),
+                    "Shard draining complete, now tombstone"
+                );
+                info.state = ShardState::Tombstone { marked_at_ms: now };
+            }
+        }
     }
 
     /// Update draining progress for a shard.
@@ -979,5 +1087,28 @@ mod tests {
         // Validate consistency
         let errors = cp.validate();
         assert!(errors.is_empty(), "Errors: {:?}", errors);
+    }
+
+    #[test]
+    fn test_shards_added_at_once_get_different_slots() {
+        let cp = create_test_control_plane(4);
+        let results: Vec<AddShardResult> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8).map(|_| scope.spawn(|| cp.add_shard())).collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap().unwrap())
+                .collect()
+        });
+
+        // A slot that is migrating must stay where it is
+        let mut moved = std::collections::HashSet::new();
+        for (slot_id, _, _) in results.iter().flat_map(|r| &r.reassignment.moves) {
+            assert!(
+                moved.insert(*slot_id),
+                "slot {} was given away twice",
+                slot_id
+            );
+        }
+        assert!(cp.validate().is_empty());
     }
 }

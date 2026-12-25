@@ -130,7 +130,7 @@ pub struct ShardPlacement {
 impl ShardPlacement {
     /// Create a new shard placement manager.
     pub fn new(num_shards: u32, config: PlacementConfig) -> Self {
-        let ring = HashRing::new(config.num_replicas);
+        let ring = HashRing::with_vnodes(config.num_replicas, config.vnodes_per_node);
 
         Self {
             config,

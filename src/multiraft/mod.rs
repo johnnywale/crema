@@ -192,7 +192,7 @@ pub mod slot_table;
 
 pub use coordinator::{
     CoordinatorState, MultiRaftBuilder, MultiRaftConfig, MultiRaftCoordinator,
-    MultiRaftShardController, MultiRaftStats, Redirect,
+    MultiRaftShardController, MultiRaftStats, Redirect, TopologyEpochs,
 };
 pub use memberlist_integration::{ShardLeaderBroadcaster, ShardLeaderTracker};
 pub use migration::{

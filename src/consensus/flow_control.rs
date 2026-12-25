@@ -12,6 +12,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
+/// How long a peer stays unreachable after its last backpressure event.
+///
+/// A queue that drains completely reports nothing any more, so the recovery
+/// cannot depend on an event.
+const UNREACHABLE_PERIOD: Duration = Duration::from_secs(5);
+
 /// Pressure level for backpressure events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PressureLevel {
@@ -158,8 +164,34 @@ impl FlowControl {
     }
 
     /// Get all unreachable peers.
+    ///
+    /// Peers without a backpressure event for a while count as recovered.
     pub fn unreachable_peers(&self) -> Vec<NodeId> {
+        self.recover_quiet_peers(UNREACHABLE_PERIOD);
         self.unreachable_peers.read().iter().copied().collect()
+    }
+
+    /// Lift the restrictions of peers whose last backpressure event is older than
+    /// `period`.
+    fn recover_quiet_peers(&self, period: Duration) {
+        let recovered: Vec<NodeId> = self
+            .unreachable_since
+            .read()
+            .iter()
+            .filter(|(_, since)| since.elapsed() >= period)
+            .map(|(peer_id, _)| *peer_id)
+            .collect();
+        if recovered.is_empty() {
+            return;
+        }
+
+        for peer_id in recovered {
+            self.reset_peer(peer_id);
+            debug!(peer_id, "Peer recovered from backpressure");
+        }
+        if self.unreachable_peers.read().is_empty() {
+            self.propose_rate_limiter.reset();
+        }
     }
 
     /// Clear a peer from the unreachable set.
@@ -394,6 +426,20 @@ impl std::fmt::Debug for RateLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_quiet_peer_recovers_without_an_event() {
+        let fc = FlowControl::with_rate_limit(128, 1000);
+        fc.handle_backpressure(2, PressureLevel::Critical);
+        fc.recover_quiet_peers(Duration::from_secs(60));
+        assert!(fc.is_unreachable(2));
+        assert_eq!(fc.current_propose_rate(), 500);
+
+        fc.recover_quiet_peers(Duration::ZERO);
+        assert!(!fc.is_unreachable(2));
+        assert_eq!(fc.get_max_inflight(2), 128);
+        assert_eq!(fc.current_propose_rate(), 1000);
+    }
 
     #[test]
     fn test_flow_control_creation() {

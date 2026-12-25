@@ -1,8 +1,8 @@
 //! Raft node wrapper that drives the consensus algorithm.
 
 use crate::checkpoint::{
-    deserialize_snapshot_data, is_valid_snapshot_data, serialize_snapshot_data, CheckpointConfig,
-    CheckpointManager, RaftStateProvider, SnapshotMetadata,
+    deserialize_snapshot, is_valid_snapshot_data, serialize_snapshot_data_with_extra,
+    CheckpointConfig, CheckpointManager, RaftStateProvider, SnapshotMetadata,
 };
 use crate::config::RaftConfig;
 use crate::config::RaftStorageType;
@@ -17,21 +17,80 @@ use crate::error::{Error, RaftError, Result};
 use crate::network::rpc::Message;
 use crate::types::{CacheCommand, NodeId, ProposalResult};
 use crate::{counter_inc, gauge_set, histogram_record_duration};
+use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
 use protobuf::Message as ProtobufMessage;
-use raft::prelude::{ConfChange, EntryType, Message as RaftMessage};
-use raft::{RawNode, Storage};
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use raft::prelude::{ConfChange, ConfState, EntryType, Message as RaftMessage, Snapshot};
+use raft::{GetEntriesContext, ProgressState, RawNode, SnapshotStatus, StateRole, Storage};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::time::MissedTickBehavior;
 use tracing::{debug, error, warn};
+
+/// How often the checkpoint loop checks the snapshot triggers.
+const CHECKPOINT_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How many election timeouts the leader waits for a follower to confirm a
+/// snapshot before it sends the snapshot again.
+const SNAPSHOT_CONFIRM_ELECTION_TIMEOUTS: usize = 30;
 
 /// Pending proposal waiting for commit.
 struct PendingProposal {
     /// Channel to notify when committed or failed.
     tx: oneshot::Sender<Result<ProposalResult>>,
+}
+
+/// The state a Raft snapshot is made of.
+struct SnapshotContents {
+    index: u64,
+    term: u64,
+    conf_state: ConfState,
+    entries: Vec<(Bytes, Bytes, Option<u64>)>,
+    /// See `CacheStateMachine::save_snapshot_extension`.
+    extension: Vec<u8>,
+}
+
+impl SnapshotContents {
+    /// Build the snapshot. Slow for a large cache, because it compresses the data.
+    fn serialize(self) -> Result<Snapshot> {
+        let entries = self.entries.iter();
+        let data = serialize_snapshot_data_with_extra(
+            entries.map(|(k, v, expires)| (k.as_ref(), v.as_ref(), *expires)),
+            &self.extension,
+        )
+        .map_err(|e| RaftError::Internal(format!("Failed to serialize snapshot data: {}", e)))?;
+
+        let mut snapshot = Snapshot::default();
+        snapshot.mut_metadata().index = self.index;
+        snapshot.mut_metadata().term = self.term;
+        *snapshot.mut_metadata().mut_conf_state() = self.conf_state;
+        snapshot.data = data.into();
+        Ok(snapshot)
+    }
+}
+
+/// Build the entry context that ties a log entry to the proposal behind it.
+///
+/// Every node numbers its own proposals, so the context carries the proposing
+/// node as well. Without it, a node could match another leader's entry against
+/// its own pending proposal and report a write as committed when it was not.
+fn encode_proposal_context(proposal_id: u64, node_id: NodeId) -> Vec<u8> {
+    let mut context = Vec::with_capacity(16);
+    context.extend_from_slice(&proposal_id.to_le_bytes());
+    context.extend_from_slice(&node_id.to_le_bytes());
+    context
+}
+
+/// Decode an entry context into (proposal_id, node_id).
+///
+/// Returns None for entries that carry no such context, such as no-op entries.
+fn decode_proposal_context(context: &[u8]) -> Option<(u64, NodeId)> {
+    let proposal_id = context.get(..8)?.try_into().ok()?;
+    let node_id = context.get(8..16)?.try_into().ok()?;
+    Some((u64::from_le_bytes(proposal_id), u64::from_le_bytes(node_id)))
 }
 
 /// The Raft node wrapper.
@@ -54,6 +113,20 @@ pub struct RaftNode {
 
     /// Next proposal ID.
     next_proposal_id: Arc<AtomicU64>,
+
+    /// Read-index requests waiting for quorum confirmation, by request ID.
+    pending_reads: Mutex<HashMap<u64, oneshot::Sender<u64>>>,
+
+    /// Serializes `process_ready`.
+    ///
+    /// Raft hands out each Ready once and its entries must be applied in
+    /// order, so only one task may process a Ready at a time.
+    ready_lock: tokio::sync::Mutex<()>,
+
+    /// Wakes the tick loop to process new proposals, reads and messages at once.
+    ///
+    /// Without it each step of a write would wait for the next tick.
+    ready_notify: RwLock<Arc<Notify>>,
 
     /// This node's ID.
     id: NodeId,
@@ -85,12 +158,19 @@ pub struct RaftNode {
     /// To prevent split-brain scenarios, we enter a fenced state where:
     /// - New write proposals are rejected
     /// - Read operations may still be allowed via read-index
-    /// - The fence is cleared when a subsequent proposal succeeds or
+    /// - The fence is cleared when one of this node's entries is applied, or
     ///   when a leader change is confirmed
     fenced: AtomicBool,
 
     /// Health checker for monitoring.
     health_checker: HealthChecker,
+
+    /// Log length below which `compact_log_if_needed` does nothing, set after a
+    /// snapshot could not replace the log.
+    next_compaction_len: AtomicUsize,
+
+    /// Ticks since each follower was sent a snapshot it has not confirmed yet.
+    unconfirmed_snapshots: Mutex<HashMap<NodeId, usize>>,
 }
 
 impl RaftNode {
@@ -226,7 +306,8 @@ impl RaftNode {
         }
 
         // Create raft config
-        let raft_config = config.to_raft_config(id);
+        let mut raft_config = config.to_raft_config(id);
+        raft_config.applied = Self::reconcile_applied_index(&storage, config.applied)?;
 
         // Create a logger (using slog)
         let logger = slog::Logger::root(slog::Discard, slog::o!());
@@ -268,7 +349,16 @@ impl RaftNode {
             state_machine,
             transport,
             pending: Arc::new(Mutex::new(HashMap::new())),
-            next_proposal_id: Arc::new(AtomicU64::new(1)),
+            // Start at a random point so that entries this node proposed before
+            // a restart cannot match the IDs of new proposals.
+            next_proposal_id: Arc::new(AtomicU64::new(
+                (u64::from(rand::random::<u32>()) << 32) | 1,
+            )),
+            pending_reads: Mutex::new(HashMap::new()),
+            ready_lock: tokio::sync::Mutex::new(()),
+            next_compaction_len: AtomicUsize::new(0),
+            unconfirmed_snapshots: Mutex::new(HashMap::new()),
+            ready_notify: RwLock::new(Arc::new(Notify::new())),
             id,
             local_addr,
             leader_id: AtomicU64::new(0),
@@ -285,6 +375,32 @@ impl RaftNode {
         // The transport already has backpressure callback support
 
         Ok(raft_node)
+    }
+
+    /// Fit the recovered applied index to what the Raft log can accept.
+    ///
+    /// raft-rs panics unless `compacted <= applied <= commit`, but a restart can
+    /// find either side out of step:
+    /// - The checkpoint may be newer than the persisted commit index, because
+    ///   the commit index is only written along with other hard state changes.
+    /// - The checkpoint may be older than the compacted log, because this node
+    ///   installed a snapshot from the leader after taking it.
+    fn reconcile_applied_index(storage: &RaftStorage, applied: u64) -> Result<u64> {
+        let applied = applied
+            .min(storage.last_index())
+            .max(storage.compacted_index());
+
+        let mut hard_state = storage
+            .initial_state()
+            .map_err(|e| RaftError::Internal(e.to_string()))?
+            .hard_state;
+        if hard_state.commit < applied {
+            // Everything up to `applied` was committed before it was applied
+            hard_state.commit = applied;
+            storage.set_hard_state(hard_state)?;
+        }
+
+        Ok(applied)
     }
 
     /// Create storage based on the configuration.
@@ -344,10 +460,14 @@ impl RaftNode {
                 RaftError::Internal("checkpoint manager not configured".to_string())
             })?;
 
-        let (index, term) = (self.applied_index(), self.term());
-
-        // Also create a Raft snapshot for InstallSnapshot RPC
-        self.create_raft_snapshot_internal(index, term)?;
+        let (index, term) = match self.create_consistent_raft_snapshot().await {
+            Ok(snapshot) => snapshot,
+            Err(e) => {
+                // It compresses the whole cache, so do not try again at once
+                manager.record_failure();
+                return Err(e);
+            }
+        };
 
         let metadata = manager
             .create_snapshot(index, term)
@@ -356,7 +476,7 @@ impl RaftNode {
 
         // Compact the Raft log to free memory
         // This removes all log entries up to the snapshot index
-        if let Err(e) = self.storage.compact(index) {
+        if let Err(e) = self.compact_log_to(index).await {
             // Log compaction failure is not fatal - snapshot is still valid
             // The log will be compacted on the next successful snapshot
             warn!(
@@ -376,6 +496,120 @@ impl RaftNode {
         Ok(metadata)
     }
 
+    /// Create a Raft snapshot whose data and membership are exactly those at its
+    /// index.
+    ///
+    /// Returns the snapshot's index and term.
+    async fn create_consistent_raft_snapshot(&self) -> Result<(u64, u64)> {
+        // Only copy the state while no entry is being applied. Raft does nothing
+        // meanwhile, so with a large cache, serializing it here as well would take
+        // longer than the followers wait for a heartbeat.
+        let contents = {
+            let _ready_guard = self.ready_lock.lock().await;
+            self.copy_snapshot_contents()?
+        };
+        let (index, term) = (contents.index, contents.term);
+        let snapshot = tokio::task::spawn_blocking(move || contents.serialize())
+            .await
+            .map_err(|e| RaftError::Internal(format!("Failed to serialize snapshot: {}", e)))??;
+
+        let _ready_guard = self.ready_lock.lock().await;
+        self.store_raft_snapshot(snapshot)?;
+        Ok((index, term))
+    }
+
+    /// Store a snapshot for followers that need entries which are no longer in the
+    /// log.
+    fn store_raft_snapshot(&self, snapshot: Snapshot) -> Result<()> {
+        let index = snapshot.get_metadata().index;
+        let data_size = snapshot.data.len();
+        // The leader may have sent a newer one while this one was created
+        if self.storage.get_snapshot().get_metadata().index <= index {
+            self.storage.set_snapshot(snapshot)?;
+            debug!(
+                node_id = self.id,
+                index, data_size, "Created Raft snapshot for InstallSnapshot RPC"
+            );
+        }
+        Ok(())
+    }
+
+    /// Drop the log entries up to an index that the stored snapshot covers.
+    async fn compact_log_to(&self, index: u64) -> Result<()> {
+        // Not while Raft reads the log, writes to it or installs a snapshot
+        let _ready_guard = self.ready_lock.lock().await;
+        let _node = self.node.lock();
+        self.storage.compact(index)
+    }
+
+    /// Copy everything that belongs into a snapshot.
+    ///
+    /// Call this while no entry is being applied. The entries share their data with
+    /// the cache.
+    fn copy_snapshot_contents(&self) -> Result<SnapshotContents> {
+        let (index, term) = self.state_machine.applied_state();
+        let conf_state = self
+            .storage
+            .initial_state()
+            .map_err(|e| RaftError::Internal(format!("Failed to get conf_state: {}", e)))?
+            .conf_state;
+        Ok(SnapshotContents {
+            index,
+            term,
+            conf_state,
+            entries: self
+                .state_machine
+                .storage()
+                .collect_entries_with_expiration(),
+            extension: self.state_machine.save_snapshot_extension(),
+        })
+    }
+
+    /// Snapshot the state and compact the log once it has grown by
+    /// `max_entries`.
+    ///
+    /// The last `keep_entries` entries stay in the log, so that a follower that
+    /// is only a little behind does not need a snapshot. This is for nodes
+    /// without a checkpoint manager.
+    ///
+    /// This can take long, so do not await it in the tick loop. Call `compact_log`
+    /// in another task if `begin_log_compaction` returns true there.
+    pub async fn compact_log_if_needed(
+        &self,
+        max_entries: usize,
+        keep_entries: u64,
+    ) -> Result<bool> {
+        if !self.begin_log_compaction(max_entries) {
+            return Ok(false);
+        }
+        self.compact_log(keep_entries).await?;
+        Ok(true)
+    }
+
+    /// Check if the log should be compacted. If so, the caller has to do it.
+    pub fn begin_log_compaction(&self, max_entries: usize) -> bool {
+        let entry_count = self.storage.entry_count();
+        if entry_count < max_entries
+            || entry_count < self.next_compaction_len.load(Ordering::Relaxed)
+        {
+            return false;
+        }
+        // Creating a large snapshot is expensive, so do not try again soon unless
+        // this one works out. This also keeps a second one from starting meanwhile.
+        self.next_compaction_len
+            .store(entry_count * 2, Ordering::Relaxed);
+        true
+    }
+
+    /// Snapshot the state and compact the log up to the last `keep_entries` entries.
+    pub async fn compact_log(&self, keep_entries: u64) -> Result<()> {
+        let (index, _term) = self.create_consistent_raft_snapshot().await?;
+        self.compact_log_to(index.saturating_sub(keep_entries))
+            .await?;
+        self.next_compaction_len.store(0, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Create a Raft snapshot for InstallSnapshot RPC.
     ///
     /// This serializes the current Moka cache state and stores it in the Raft
@@ -389,57 +623,10 @@ impl RaftNode {
     /// # Returns
     /// The Raft index at which the snapshot was created.
     pub fn create_raft_snapshot(&self) -> Result<u64> {
-        let index = self.applied_index();
-        let term = self.term();
-        self.create_raft_snapshot_internal(index, term)?;
+        let contents = self.copy_snapshot_contents()?;
+        let index = contents.index;
+        self.store_raft_snapshot(contents.serialize()?)?;
         Ok(index)
-    }
-
-    /// Internal method to create Raft snapshot at a specific index/term.
-    fn create_raft_snapshot_internal(&self, index: u64, term: u64) -> Result<()> {
-        // Collect all entries from the cache with expiration times
-        let entries = self
-            .state_machine
-            .storage()
-            .collect_entries_with_expiration();
-        let entry_count = entries.len();
-
-        // Serialize entries using LZ4 compression (includes expiration times)
-        let data = serialize_snapshot_data(
-            entries
-                .iter()
-                .map(|(k, v, expires)| (k.as_ref(), v.as_ref(), *expires)),
-        )
-        .map_err(|e| RaftError::Internal(format!("Failed to serialize snapshot data: {}", e)))?;
-
-        let data_size = data.len();
-
-        // Get current conf_state from storage
-        let conf_state = {
-            let node = self.node.lock();
-            node.raft
-                .store()
-                .initial_state()
-                .map_err(|e| RaftError::Internal(format!("Failed to get conf_state: {}", e)))?
-                .conf_state
-        };
-
-        // Create Raft Snapshot
-        let mut snapshot = raft::prelude::Snapshot::default();
-        snapshot.mut_metadata().index = index;
-        snapshot.mut_metadata().term = term;
-        *snapshot.mut_metadata().mut_conf_state() = conf_state;
-        snapshot.data = data.into();
-
-        // Store the snapshot
-        self.storage.set_snapshot(snapshot)?;
-
-        debug!(
-            node_id = self.id,
-            index, term, entry_count, data_size, "Created Raft snapshot for InstallSnapshot RPC"
-        );
-
-        Ok(())
     }
 
     /// Load state from the latest snapshot.
@@ -491,6 +678,144 @@ impl RaftNode {
         }
     }
 
+    /// Restore the state machine from the snapshot held in Raft storage.
+    ///
+    /// A follower that installed a snapshot from the leader has the data only
+    /// there: its log is compacted up to the snapshot and any checkpoint file
+    /// is older. Call this on startup, after loading the latest checkpoint.
+    pub async fn recover_from_raft_storage(&self) -> Result<()> {
+        // The state machine skips entries up to its applied index. If the log ends
+        // before the checkpoint, because it was lost or its end was never synced,
+        // new entries get those indexes again and must not be skipped.
+        let last_index = self.storage.last_index();
+        if self.applied_index() > last_index {
+            warn!(
+                node_id = self.id,
+                checkpoint_index = self.applied_index(),
+                last_index,
+                "The checkpoint is newer than the Raft log, continuing at the end of the log"
+            );
+            let term = Storage::term(&self.storage, last_index)
+                .map_err(|e| RaftError::Internal(e.to_string()))?;
+            self.state_machine.set_recovered_state(last_index, term);
+        }
+
+        let compacted_index = self.storage.compacted_index();
+        if self.applied_index() >= compacted_index {
+            self.recover_main_group_state()?;
+            self.connect_added_members().await;
+            return Ok(());
+        }
+
+        let snapshot = self.storage.get_snapshot();
+        let (index, term) = (snapshot.get_metadata().index, snapshot.get_metadata().term);
+        if index >= compacted_index && is_valid_snapshot_data(&snapshot.data) {
+            self.restore_snapshot_to_state_machine(index, term, &snapshot.data)
+                .await;
+        }
+
+        if self.applied_index() < compacted_index {
+            return Err(RaftError::Internal(format!(
+                "no snapshot covers the compacted Raft log (compacted to {}, recovered to {})",
+                compacted_index,
+                self.applied_index()
+            ))
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Tell the transport about members that this node only knows from a snapshot.
+    async fn connect_added_members(&self) {
+        for (node_id, addr) in self.state_machine.member_addrs() {
+            // Gossip may have told it a newer address
+            if node_id != self.id && self.transport.get_peer(node_id).is_none() {
+                self.transport.add_peer(node_id, addr).await;
+            }
+        }
+    }
+
+    /// Restore the topology claim and the member addresses after loading a checkpoint,
+    /// which has only the cache entries.
+    ///
+    /// Raft does not apply the entries up to the checkpoint again. Without their
+    /// claims this node would accept an epoch the other nodes reject.
+    fn recover_main_group_state(&self) -> Result<()> {
+        let snapshot = self.storage.get_snapshot();
+        if is_valid_snapshot_data(&snapshot.data) {
+            let (_, extension) = deserialize_snapshot(&snapshot.data)
+                .map_err(|e| RaftError::Internal(format!("Failed to read snapshot: {}", e)))?;
+            self.state_machine.restore_main_group_state(&extension);
+        }
+
+        // The entries after it are still in the log. Read them in pieces, because the
+        // log can be large.
+        const READ_BYTES: u64 = 1024 * 1024;
+        let mut next_index = self.storage.first_index();
+        while next_index <= self.applied_index() {
+            let entries = self
+                .storage
+                .entries(
+                    next_index,
+                    self.applied_index() + 1,
+                    READ_BYTES,
+                    GetEntriesContext::empty(false),
+                )
+                .map_err(|e| RaftError::Internal(format!("Failed to read the Raft log: {}", e)))?;
+            next_index += entries.len() as u64;
+            for entry in entries {
+                if entry.data.is_empty() {
+                    continue;
+                }
+                if entry.get_entry_type() == EntryType::EntryConfChange {
+                    if let Ok(cc) = ConfChange::parse_from_bytes(&entry.data) {
+                        self.note_member_addr(&cc);
+                    }
+                    continue;
+                }
+                if let Ok(CacheCommand::ClaimTopologyEpoch(claim)) =
+                    CacheCommand::from_bytes(&entry.data)
+                {
+                    self.state_machine.apply_topology_claim(claim);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Create snapshots whenever the configured triggers fire.
+    ///
+    /// Runs until the node is dropped and does nothing while it is shut down.
+    /// Creating a snapshot also compacts the Raft log, which would otherwise
+    /// grow forever.
+    pub async fn run_checkpoint_loop(node: Weak<Self>) {
+        // Not the manager's last index: checkpoint files of an earlier run can have
+        // higher indexes than a log that started over
+        let mut snapshot_index = node.upgrade().map_or(0, |node| node.applied_index());
+        loop {
+            tokio::time::sleep(CHECKPOINT_CHECK_INTERVAL).await;
+
+            let Some(node) = node.upgrade() else { break };
+            if !node.is_accepting_proposals() {
+                continue;
+            }
+
+            let Some(manager) = node.checkpoint_manager() else {
+                continue;
+            };
+            // Skip the time trigger when nothing was applied since the last snapshot
+            if !manager.should_snapshot() || node.applied_index() == snapshot_index {
+                continue;
+            }
+            match node.create_snapshot().await {
+                Ok(metadata) => snapshot_index = metadata.raft_index,
+                Err(e) => {
+                    warn!(node_id = node.id, error = %e, "Failed to create periodic snapshot");
+                }
+            }
+        }
+    }
+
     /// Record an entry for checkpoint threshold tracking.
     ///
     /// Returns `true` if the entry was recorded, `false` if backpressure was applied.
@@ -528,6 +853,17 @@ impl RaftNode {
         }
     }
 
+    /// Give up the leadership and do nothing until the guard is dropped.
+    #[cfg(test)]
+    pub(crate) async fn pause_without_leader(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        let guard = self.ready_lock.lock().await;
+        let mut node = self.node.lock();
+        let term = node.raft.term;
+        node.raft.become_follower(term, raft::INVALID_ID);
+        drop(node);
+        guard
+    }
+
     /// Check if this node is the leader.
     pub fn is_leader(&self) -> bool {
         self.leader_id() == Some(self.id)
@@ -550,7 +886,7 @@ impl RaftNode {
     /// - After operator intervention
     pub fn clear_fenced(&self) {
         if self.fenced.swap(false, Ordering::SeqCst) {
-            debug!(node_id = self.id, "Fenced state manually cleared");
+            debug!(node_id = self.id, "Fenced state cleared");
         }
     }
 
@@ -585,6 +921,12 @@ impl RaftNode {
         self.state_machine.applied_index()
     }
 
+    /// Get the current learners, which receive the log but do not vote.
+    pub fn learners(&self) -> Vec<NodeId> {
+        let node = self.node.lock();
+        node.raft.prs().conf().to_conf_state().learners
+    }
+
     /// Get the current voters in the cluster.
     /// This is useful for debugging and verifying cluster configuration.
     pub fn voters(&self) -> Vec<NodeId> {
@@ -612,7 +954,6 @@ impl RaftNode {
     /// - `Ok(read_index)` - The index at which the read is linearizable
     /// - `Err(NotLeader)` - This node is not the leader
     /// - `Err(Timeout)` - Read-Index request timed out
-    #[allow(clippy::await_holding_lock)]
     pub async fn read_index(&self) -> Result<u64> {
         // Step 1: Check if we're the leader
         if !self.is_leader() {
@@ -622,118 +963,140 @@ impl RaftNode {
             .into());
         }
 
-        // Step 2: Generate unique context for this read request
+        self.request_read_index(true).await
+    }
+
+    /// Wait until this node has applied everything that was committed in the
+    /// cluster when this was called.
+    ///
+    /// Unlike `read_index` this also works on a follower, which asks the leader.
+    pub async fn catch_up_with_leader(&self) -> Result<u64> {
+        self.request_read_index(false).await
+    }
+
+    async fn request_read_index(&self, leader_only: bool) -> Result<u64> {
+        // Step 2: Register the request under a unique ID
         let read_id = self.next_proposal_id.fetch_add(1, Ordering::SeqCst);
-        let ctx = read_id.to_le_bytes().to_vec();
+        let (tx, rx) = oneshot::channel();
+        self.pending_reads.lock().insert(read_id, tx);
 
         debug!(
             node_id = self.id,
             read_id, "READ_INDEX: Initiating read-index request"
         );
 
-        // Step 3: Request read index from Raft
-        {
-            let mut node = self.node.lock();
-            node.read_index(ctx.clone());
+        let result = self.wait_for_read_index(read_id, rx, leader_only).await;
+        self.pending_reads.lock().remove(&read_id);
+
+        if let Ok(read_index) = &result {
+            debug!(
+                node_id = self.id,
+                read_id, read_index, "READ_INDEX: Read linearizable at index"
+            );
         }
+        result
+    }
 
-        // Step 4: Wait for ReadState with our context
-        let timeout = Duration::from_millis(
-            self.config.election_tick as u64 * self.config.tick_interval_ms * 2,
-        );
-        let start = Instant::now();
+    /// Request a read index and wait until it is confirmed and applied.
+    async fn wait_for_read_index(
+        &self,
+        read_id: u64,
+        mut rx: oneshot::Receiver<u64>,
+        leader_only: bool,
+    ) -> Result<u64> {
+        const POLL_INTERVAL: Duration = Duration::from_millis(1);
 
-        loop {
-            // Check timeout
-            if start.elapsed() > timeout {
+        let tick = Duration::from_millis(self.config.tick_interval_ms.max(1));
+        let deadline = Instant::now() + tick * self.config.election_tick as u32 * 2;
+        let mut next_request = Instant::now();
+
+        // Wait for a quorum to confirm the leadership. raft-rs drops the request
+        // while the leader has not committed an entry in its own term, so repeat
+        // it. The request ID makes repeats harmless.
+        let read_index = loop {
+            if leader_only && !self.is_leader() {
+                return Err(RaftError::NotLeader {
+                    leader: self.leader_id(),
+                }
+                .into());
+            }
+            if Instant::now() >= deadline {
                 warn!(
                     node_id = self.id,
                     read_id, "READ_INDEX: Timeout waiting for ReadState"
                 );
                 return Err(RaftError::Internal("read-index timeout".to_string()).into());
             }
-
-            // Check if we're still leader
-            if !self.is_leader() {
-                return Err(RaftError::NotLeader {
-                    leader: self.leader_id(),
-                }
-                .into());
+            if Instant::now() >= next_request {
+                self.node.lock().read_index(read_id.to_le_bytes().to_vec());
+                next_request = Instant::now() + tick;
+                self.wake();
             }
 
-            // Check for our ReadState in ready
-            {
-                let mut node = self.node.lock();
-                if node.has_ready() {
-                    let ready = node.ready();
-                    let read_states = ready.read_states();
-
-                    for rs in read_states {
-                        if rs.request_ctx.as_slice() == ctx.as_slice() {
-                            let read_index = rs.index;
-                            debug!(
-                                node_id = self.id,
-                                read_id, read_index, "READ_INDEX: Got ReadState"
-                            );
-
-                            // Advance the ready state
-                            let light_ready = node.advance(ready);
-                            node.advance_apply();
-
-                            // Send any messages generated
-                            drop(node);
-
-                            // Process any messages from light_ready
-                            let messages = light_ready.messages();
-                            if !messages.is_empty() {
-                                self.transport.send_messages(messages.to_vec());
-                            }
-
-                            // Step 5: Wait for applied_index to reach read_index
-                            while self.applied_index() < read_index {
-                                if start.elapsed() > timeout {
-                                    warn!(
-                                        node_id = self.id,
-                                        read_id,
-                                        read_index,
-                                        applied = self.applied_index(),
-                                        "READ_INDEX: Timeout waiting for apply"
-                                    );
-                                    return Err(RaftError::Internal(
-                                        "read-index apply timeout".to_string(),
-                                    )
-                                    .into());
-                                }
-                                tokio::task::yield_now().await;
-                            }
-
-                            debug!(
-                                node_id = self.id,
-                                read_id, read_index, "READ_INDEX: Read linearizable at index"
-                            );
-                            return Ok(read_index);
-                        }
-                    }
-
-                    // ReadState not found yet, advance ready anyway
-                    let _light_ready = node.advance(ready);
-                    node.advance_apply();
-                }
+            match tokio::time::timeout_at(next_request.into(), &mut rx).await {
+                Ok(Ok(read_index)) => break read_index,
+                Ok(Err(_)) => return Err(RaftError::ProposalDropped.into()),
+                Err(_) => {}
             }
+        };
 
-            // Yield to allow other tasks and tick processing
-            tokio::task::yield_now().await;
+        while self.applied_index() < read_index {
+            if Instant::now() >= deadline {
+                warn!(
+                    node_id = self.id,
+                    read_id,
+                    read_index,
+                    applied = self.applied_index(),
+                    "READ_INDEX: Timeout waiting for apply"
+                );
+                return Err(RaftError::Internal("read-index apply timeout".to_string()).into());
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
         }
+
+        Ok(read_index)
     }
 
     /// Propose a command to the Raft cluster.
     ///
     /// This will return when the command is committed (not just proposed).
     pub async fn propose(&self, command: CacheCommand) -> Result<ProposalResult> {
-        let start = Instant::now();
-        let node_id_str = self.id.to_string();
-        debug!("PROPOSE: Starting proposal, is_leader={}", self.is_leader());
+        self.check_can_propose().await?;
 
+        // Pre-validate command
+        Self::validate_command(&command)?;
+
+        self.propose_with_fencing(command.to_bytes()?).await
+    }
+
+    /// Propose raw bytes to the Raft cluster.
+    ///
+    /// This is a lower-level version of `propose` that takes pre-serialized data.
+    /// Used by ShardRaftNode to propose migration commands alongside cache commands.
+    ///
+    /// This will return when the data is committed (not just proposed).
+    pub async fn propose_raw(&self, data: Vec<u8>) -> Result<ProposalResult> {
+        self.check_can_propose().await?;
+        self.propose_with_fencing(data).await
+    }
+
+    /// Propose raw bytes on any member. Raft passes them on if another node leads.
+    ///
+    /// Returns once this node has applied them. If that takes too long, the outcome is
+    /// unknown, so only use this for data that may be proposed again.
+    pub async fn propose_raw_on_any_member(&self, data: Vec<u8>) -> Result<ProposalResult> {
+        if self.is_leader() {
+            return self.propose_raw(data).await;
+        }
+        if !self.accepting_proposals.load(Ordering::SeqCst) {
+            return Err(RaftError::NotReady.into());
+        }
+        self.submit_proposal(data).await
+    }
+
+    /// Check that this node may propose: accepting, not fenced, within the
+    /// propose rate, and leader.
+    async fn check_can_propose(&self) -> Result<()> {
         // Check if accepting proposals (for graceful shutdown)
         if !self.accepting_proposals.load(Ordering::SeqCst) {
             return Err(RaftError::NotReady.into());
@@ -762,261 +1125,88 @@ impl RaftNode {
             .into());
         }
 
-        // Pre-validate command
-        Self::validate_command(&command)?;
+        Ok(())
+    }
 
-        // Generate proposal ID
-        let proposal_id = self.next_proposal_id.fetch_add(1, Ordering::SeqCst);
-        debug!("PROPOSE: Generated proposal_id={}", proposal_id);
-
-        // Serialize command
-        let data = command.to_bytes()?;
-
-        // Create completion channel
-        let (tx, rx) = oneshot::channel();
-
-        // Store pending proposal
-        {
-            let mut pending = self.pending.lock();
-            pending.insert(proposal_id, PendingProposal { tx });
-        }
-
-        // Propose to Raft
-        {
-            let mut node = self.node.lock();
-            // Use proposal_id as context for tracking
-            let context = proposal_id.to_le_bytes().to_vec();
-            debug!("PROPOSE: Calling node.propose()");
-            if let Err(e) = node.propose(context, data) {
-                // Remove pending proposal
-                self.pending.lock().remove(&proposal_id);
-                debug!("PROPOSE: node.propose() failed: {}", e);
-                // Record failure metrics
-                counter_inc!(
-                    crate::metrics::descriptors::RAFT_PROPOSALS_TOTAL,
-                    "node_id" => node_id_str.clone(),
-                    "success" => "false"
-                );
-                histogram_record_duration!(
-                    crate::metrics::descriptors::RAFT_PROPOSAL_DURATION_SECONDS,
-                    start.elapsed(),
-                    "node_id" => node_id_str,
-                    "success" => "false"
-                );
-                return Err(RaftError::Internal(e.to_string()).into());
+    /// Submit a proposal and fence this node if the outcome is unknown.
+    async fn propose_with_fencing(&self, data: Vec<u8>) -> Result<ProposalResult> {
+        let term = self.term();
+        match self.submit_proposal(data).await {
+            // A new term has begun, so an election has decided what became of the
+            // proposal. A fence could stay up for good: it is cleared by the next
+            // entry of this node, which it does not let through.
+            Err(Error::Timeout) if self.term() != term => {
+                Err(RaftError::Internal("proposal timeout".to_string()).into())
             }
-            debug!("PROPOSE: node.propose() succeeded");
-        }
-
-        // Wait for commit with timeout to prevent indefinite hangs
-        // TC22 fix: Increase timeout to handle backpressure and message reordering scenarios.
-        // Use at least 5 seconds or 3x election_timeout, whichever is larger.
-        let election_timeout_ms = self.config.election_tick as u64 * self.config.tick_interval_ms;
-        let min_timeout_ms = 5000u64; // Minimum 5 seconds for robustness
-        let timeout_ms = std::cmp::max(election_timeout_ms * 3, min_timeout_ms);
-        let timeout_duration = Duration::from_millis(timeout_ms);
-        debug!(
-            "PROPOSE: Waiting for commit on proposal_id={} (timeout={}ms)",
-            proposal_id, timeout_ms
-        );
-
-        let result = tokio::select! {
-            result = rx => {
-                match result {
-                    Ok(res) => {
-                        debug!("PROPOSE: Commit received for proposal_id={}", proposal_id);
-                        res
-                    }
-                    Err(_) => {
-                        debug!("PROPOSE: Proposal dropped for proposal_id={}", proposal_id);
-                        Err(RaftError::ProposalDropped.into())
-                    }
-                }
-            }
-            _ = tokio::time::sleep(timeout_duration) => {
-                // Timeout: clean up pending mapping to prevent memory leak
-                self.pending.lock().remove(&proposal_id);
-
+            Err(Error::Timeout) => {
                 // CRITICAL: Set fenced state to prevent split-brain scenarios
                 // The proposal might have been committed on other nodes even though
                 // we timed out waiting for confirmation. Accepting new writes could
                 // lead to inconsistent state.
                 self.fenced.store(true, Ordering::SeqCst);
-
                 warn!(
                     node_id = self.id,
-                    proposal_id,
-                    timeout_ms,
                     "PROPOSE: Timeout waiting for proposal - node is now FENCED"
                 );
                 Err(RaftError::Internal("proposal timeout - node fenced".to_string()).into())
             }
+            result => result,
+        }
+    }
+
+    /// Append data to the Raft log and wait until this node has applied it.
+    ///
+    /// Returns `Error::Timeout` if the outcome is still unknown after the
+    /// commit timeout.
+    async fn submit_proposal(&self, data: Vec<u8>) -> Result<ProposalResult> {
+        let start = Instant::now();
+
+        // Register the proposal before Raft can commit it
+        let proposal_id = self.next_proposal_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        self.pending
+            .lock()
+            .insert(proposal_id, PendingProposal { tx });
+
+        let context = encode_proposal_context(proposal_id, self.id);
+        let proposed = self.node.lock().propose(context, data);
+
+        let result = match proposed {
+            Ok(()) => {
+                self.wake();
+
+                // TC22 fix: Increase timeout to handle backpressure and message reordering
+                // scenarios. Use at least 5 seconds or 3x election_timeout, whichever is larger.
+                let election_timeout_ms =
+                    self.config.election_tick as u64 * self.config.tick_interval_ms;
+                let timeout = Duration::from_millis((election_timeout_ms * 3).max(5000));
+                debug!(
+                    "PROPOSE: Waiting for commit on proposal_id={} (timeout={:?})",
+                    proposal_id, timeout
+                );
+
+                match tokio::time::timeout(timeout, rx).await {
+                    Ok(Ok(result)) => result,
+                    Ok(Err(_)) => Err(RaftError::ProposalDropped.into()),
+                    Err(_) => Err(Error::Timeout),
+                }
+            }
+            // There is no leader, or it is handing over the leadership
+            Err(raft::Error::ProposalDropped) => Err(RaftError::ProposalDropped.into()),
+            Err(e) => Err(RaftError::Internal(e.to_string()).into()),
         };
 
-        // If proposal succeeded, clear any fenced state
-        // A successful proposal confirms the node can communicate properly
-        if result.is_ok() && self.fenced.load(Ordering::SeqCst) {
-            self.fenced.store(false, Ordering::SeqCst);
-            debug!(
-                node_id = self.id,
-                "Fenced state cleared after successful proposal"
-            );
-        }
+        // No-op when the proposal completed; otherwise prevents a leak
+        self.pending.lock().remove(&proposal_id);
 
-        // Record metrics
-        let duration = start.elapsed();
-        let success = result.is_ok();
-        let success_str = if success { "true" } else { "false" };
-
-        counter_inc!(
-            crate::metrics::descriptors::RAFT_PROPOSALS_TOTAL,
-            "node_id" => node_id_str.clone(),
-            "success" => success_str
-        );
-        histogram_record_duration!(
-            crate::metrics::descriptors::RAFT_PROPOSAL_DURATION_SECONDS,
-            duration,
-            "node_id" => node_id_str,
-            "success" => success_str
-        );
-
+        self.record_proposal_metrics(result.is_ok(), start.elapsed());
         result
     }
 
-    /// Propose raw bytes to the Raft cluster.
-    ///
-    /// This is a lower-level version of `propose` that takes pre-serialized data.
-    /// Used by ShardRaftNode to propose migration commands alongside cache commands.
-    ///
-    /// This will return when the data is committed (not just proposed).
-    pub async fn propose_raw(&self, data: Vec<u8>) -> Result<ProposalResult> {
-        let start = Instant::now();
+    /// Record the outcome of a proposal.
+    #[allow(unused_variables)]
+    fn record_proposal_metrics(&self, success: bool, duration: Duration) {
         let node_id_str = self.id.to_string();
-        debug!(
-            "PROPOSE_RAW: Starting proposal, is_leader={}, data_len={}",
-            self.is_leader(),
-            data.len()
-        );
-
-        // Check if accepting proposals (for graceful shutdown)
-        if !self.accepting_proposals.load(Ordering::SeqCst) {
-            return Err(RaftError::NotReady.into());
-        }
-
-        // Check if node is fenced due to unknown proposal state
-        if self.fenced.load(Ordering::SeqCst) {
-            warn!(
-                node_id = self.id,
-                "Node is fenced due to unknown proposal state, rejecting new proposals"
-            );
-            return Err(RaftError::Internal(
-                "node is fenced due to unknown proposal state".to_string(),
-            )
-            .into());
-        }
-
-        // Check rate limit
-        self.flow_control.check_propose_rate().await?;
-
-        if !self.is_leader() {
-            return Err(RaftError::NotLeader {
-                leader: self.leader_id(),
-            }
-            .into());
-        }
-
-        // Generate proposal ID
-        let proposal_id = self.next_proposal_id.fetch_add(1, Ordering::SeqCst);
-        debug!("PROPOSE_RAW: Generated proposal_id={}", proposal_id);
-
-        // Create completion channel
-        let (tx, rx) = oneshot::channel();
-
-        // Store pending proposal
-        {
-            let mut pending = self.pending.lock();
-            pending.insert(proposal_id, PendingProposal { tx });
-        }
-
-        // Propose to Raft
-        {
-            let mut node = self.node.lock();
-            // Use proposal_id as context for tracking
-            let context = proposal_id.to_le_bytes().to_vec();
-            debug!("PROPOSE_RAW: Calling node.propose()");
-            if let Err(e) = node.propose(context, data) {
-                // Remove pending proposal
-                self.pending.lock().remove(&proposal_id);
-                debug!("PROPOSE_RAW: node.propose() failed: {}", e);
-                // Record failure metrics
-                counter_inc!(
-                    crate::metrics::descriptors::RAFT_PROPOSALS_TOTAL,
-                    "node_id" => node_id_str.clone(),
-                    "success" => "false"
-                );
-                histogram_record_duration!(
-                    crate::metrics::descriptors::RAFT_PROPOSAL_DURATION_SECONDS,
-                    start.elapsed(),
-                    "node_id" => node_id_str,
-                    "success" => "false"
-                );
-                return Err(RaftError::Internal(e.to_string()).into());
-            }
-            debug!("PROPOSE_RAW: node.propose() succeeded");
-        }
-
-        // Wait for commit with timeout to prevent indefinite hangs
-        let election_timeout_ms = self.config.election_tick as u64 * self.config.tick_interval_ms;
-        let min_timeout_ms = 5000u64;
-        let timeout_ms = std::cmp::max(election_timeout_ms * 3, min_timeout_ms);
-        let timeout_duration = Duration::from_millis(timeout_ms);
-        debug!(
-            "PROPOSE_RAW: Waiting for commit on proposal_id={} (timeout={}ms)",
-            proposal_id, timeout_ms
-        );
-
-        let result = tokio::select! {
-            result = rx => {
-                match result {
-                    Ok(res) => {
-                        debug!("PROPOSE_RAW: Commit received for proposal_id={}", proposal_id);
-                        res
-                    }
-                    Err(_) => {
-                        debug!("PROPOSE_RAW: Proposal dropped for proposal_id={}", proposal_id);
-                        Err(RaftError::ProposalDropped.into())
-                    }
-                }
-            }
-            _ = tokio::time::sleep(timeout_duration) => {
-                // Timeout: clean up pending mapping to prevent memory leak
-                self.pending.lock().remove(&proposal_id);
-
-                // CRITICAL: Set fenced state to prevent split-brain scenarios
-                self.fenced.store(true, Ordering::SeqCst);
-
-                warn!(
-                    node_id = self.id,
-                    proposal_id,
-                    timeout_ms,
-                    "PROPOSE_RAW: Timeout waiting for proposal - node is now FENCED"
-                );
-                Err(RaftError::Internal("proposal timeout - node fenced".to_string()).into())
-            }
-        };
-
-        // If proposal succeeded, clear any fenced state
-        if result.is_ok() && self.fenced.load(Ordering::SeqCst) {
-            self.fenced.store(false, Ordering::SeqCst);
-            debug!(
-                node_id = self.id,
-                "Fenced state cleared after successful proposal"
-            );
-        }
-
-        // Record metrics
-        let duration = start.elapsed();
-        let success = result.is_ok();
         let success_str = if success { "true" } else { "false" };
 
         counter_inc!(
@@ -1030,8 +1220,6 @@ impl RaftNode {
             "node_id" => node_id_str,
             "success" => success_str
         );
-
-        result
     }
 
     /// Propose a configuration change to add or remove a node from the Raft cluster.
@@ -1066,24 +1254,42 @@ impl RaftNode {
             .into());
         }
 
-        // Don't add a node that's already a voter
-        if change_type == raft::prelude::ConfChangeType::AddNode && self.voters().contains(&node_id)
-        {
-            debug!("CONF_CHANGE: Node {} is already a voter, skipping", node_id);
-            return Ok(());
-        }
-
-        // Don't remove a node that's not a voter
-        if change_type == raft::prelude::ConfChangeType::RemoveNode
-            && !self.voters().contains(&node_id)
-        {
+        if self.is_membership_applied(change_type, node_id) {
             debug!(
-                "CONF_CHANGE: Node {} is not a voter, skipping removal",
-                node_id
+                "CONF_CHANGE: {:?} for node {} is already in effect, skipping",
+                change_type, node_id
             );
             return Ok(());
         }
 
+        self.submit_conf_change(change_type, node_id, node_addr)
+    }
+
+    /// Check if the current membership is what a change would lead to.
+    fn is_membership_applied(
+        &self,
+        change_type: raft::prelude::ConfChangeType,
+        node_id: NodeId,
+    ) -> bool {
+        use raft::prelude::ConfChangeType;
+        let is_voter = self.voters().contains(&node_id);
+        let is_learner = self.learners().contains(&node_id);
+        match change_type {
+            ConfChangeType::AddNode => is_voter,
+            ConfChangeType::AddLearnerNode => is_learner,
+            ConfChangeType::RemoveNode => !is_voter && !is_learner,
+        }
+    }
+
+    /// Hand a configuration change to Raft without waiting for it.
+    ///
+    /// On a follower Raft passes it on to the leader.
+    pub(crate) fn submit_conf_change(
+        &self,
+        change_type: raft::prelude::ConfChangeType,
+        node_id: NodeId,
+        node_addr: Option<std::net::SocketAddr>,
+    ) -> Result<()> {
         // Create ConfChange
         let mut cc = raft::prelude::ConfChange::default();
         cc.set_change_type(change_type);
@@ -1100,17 +1306,92 @@ impl RaftNode {
         // Propose to Raft
         {
             let mut node = self.node.lock();
+            // Raft would drop this one without an error
+            if node.raft.state == StateRole::Leader && node.raft.has_pending_conf() {
+                return Err(RaftError::ConfigChangeInProgress.into());
+            }
             if let Err(e) = node.propose_conf_change(vec![], cc) {
                 error!("CONF_CHANGE: Failed to propose: {}", e);
                 return Err(RaftError::Internal(e.to_string()).into());
             }
         }
+        self.wake();
 
         debug!(
             "CONF_CHANGE: Successfully proposed {:?} for node {}",
             change_type, node_id
         );
         Ok(())
+    }
+
+    /// Change the membership and wait until this node has applied the change.
+    ///
+    /// Works on any member, because Raft passes the proposal on to the leader.
+    pub async fn change_membership(
+        &self,
+        change_type: raft::prelude::ConfChangeType,
+        node_id: NodeId,
+        node_addr: Option<std::net::SocketAddr>,
+        timeout: Duration,
+    ) -> Result<()> {
+        // The leader drops a change from another node without an error while
+        // another one is in progress
+        const PROPOSE_INTERVAL: Duration = Duration::from_secs(1);
+        const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+        let start = Instant::now();
+        let mut last_proposed: Option<Instant> = None;
+        let mut last_error = None;
+        while !self.is_membership_applied(change_type, node_id) {
+            if start.elapsed() >= timeout {
+                return Err(last_error.unwrap_or(Error::Timeout));
+            }
+            if last_proposed.map_or(true, |at| at.elapsed() >= PROPOSE_INTERVAL) {
+                last_proposed = Some(Instant::now());
+                last_error = self
+                    .submit_conf_change(change_type, node_id, node_addr)
+                    .err();
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+        Ok(())
+    }
+
+    /// Hand leadership to another voter and wait until it has taken over.
+    ///
+    /// Only works on the leader.
+    pub async fn transfer_leadership(&self, to_node: NodeId, timeout: Duration) -> Result<()> {
+        if !self.is_leader() {
+            return Err(RaftError::NotLeader {
+                leader: self.leader_id(),
+            }
+            .into());
+        }
+
+        self.node.lock().transfer_leader(to_node);
+        self.wake();
+
+        let start = Instant::now();
+        while self.leader_id() != Some(to_node) {
+            if start.elapsed() >= timeout {
+                return Err(Error::Timeout);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(())
+    }
+
+    /// The last log index known to be on another member, or None if this node is
+    /// not the leader or the node is not a member.
+    pub fn matched_index(&self, node_id: NodeId) -> Option<u64> {
+        let node = self.node.lock();
+        if node.raft.state != raft::StateRole::Leader {
+            return None;
+        }
+        node.raft
+            .prs()
+            .get(node_id)
+            .map(|progress| progress.matched)
     }
 
     /// Add a new node to the Raft cluster.
@@ -1141,7 +1422,7 @@ impl RaftNode {
     /// Validate a command before proposing.
     fn validate_command(command: &CacheCommand) -> Result<()> {
         match command {
-            CacheCommand::Put { key, value, .. } => {
+            CacheCommand::Put { key, value, .. } | CacheCommand::Import { key, value, .. } => {
                 if key.is_empty() {
                     return Err(crate::error::Error::Config(
                         "key cannot be empty".to_string(),
@@ -1154,14 +1435,20 @@ impl RaftNode {
                     ));
                 }
             }
-            CacheCommand::Delete { key } => {
+            CacheCommand::Delete { key }
+            | CacheCommand::RevokeImport { key }
+            | CacheCommand::DeleteReleased { key, .. } => {
                 if key.is_empty() {
                     return Err(crate::error::Error::Config(
                         "key cannot be empty".to_string(),
                     ));
                 }
             }
-            CacheCommand::Clear => {}
+            CacheCommand::Clear
+            | CacheCommand::ClaimTopologyEpoch(_)
+            | CacheCommand::ReleaseSlot(_)
+            | CacheCommand::AcquireSlot(_)
+            | CacheCommand::ClearReleasedSlot(_) => {}
             CacheCommand::Get { key } => {
                 // Get should not be proposed to Raft (read-only), but validate anyway
                 if key.is_empty() {
@@ -1175,7 +1462,7 @@ impl RaftNode {
     }
 
     /// Handle an incoming Raft message from a peer.
-    pub fn step(&self, msg: RaftMessage) -> Result<()> {
+    pub fn step(&self, mut msg: RaftMessage) -> Result<()> {
         let msg_type = msg.get_msg_type();
         let msg_term = msg.term;
         let msg_from = msg.from;
@@ -1265,6 +1552,7 @@ impl RaftNode {
         }
 
         let mut node = self.node.lock();
+        let lost_log_report = Self::handle_lost_log(&mut node, &mut msg);
         let result = node.step(msg);
 
         // Log state after step
@@ -1272,6 +1560,10 @@ impl RaftNode {
         let leader_after = node.raft.leader_id;
         let state_after = node.raft.state;
         drop(node); // Release lock before logging
+
+        if let Some(report) = lost_log_report {
+            self.transport.send_messages(vec![report]);
+        }
 
         if term_after != current_term {
             debug!(
@@ -1296,11 +1588,65 @@ impl RaftNode {
             error!(node_id = self.id, error = %e, "STEP: Failed to process message");
             RaftError::Internal(e.to_string())
         })?;
+        self.wake();
         Ok(())
     }
 
+    /// Let a follower that lost its log catch up again.
+    ///
+    /// With in-memory storage a restarted follower has an empty log, but the
+    /// leader still counts on the entries it acknowledged before. raft-rs assumes
+    /// that this cannot happen: it panics on the leader's next heartbeat, which
+    /// carries a commit index the follower does not have, and the leader ignores
+    /// rejections below the acknowledged index.
+    ///
+    /// Adjusts the message before it is stepped. On a follower that lost entries,
+    /// returns a message that tells the leader where its log ends.
+    fn handle_lost_log(
+        node: &mut RawNode<RaftStorage>,
+        msg: &mut RaftMessage,
+    ) -> Option<RaftMessage> {
+        use raft::prelude::MessageType;
+
+        match msg.get_msg_type() {
+            MessageType::MsgHeartbeat if msg.term >= node.raft.term => {
+                let last_index = node.raft.raft_log.last_index();
+                if msg.commit <= last_index {
+                    return None;
+                }
+                warn!(
+                    node_id = node.raft.id,
+                    last_index,
+                    leader_commit = msg.commit,
+                    "This node lost its Raft log, requesting it from the leader"
+                );
+                let report = RaftMessage {
+                    msg_type: MessageType::MsgAppendResponse,
+                    from: node.raft.id,
+                    to: msg.from,
+                    term: msg.term,
+                    index: msg.commit,
+                    reject: true,
+                    reject_hint: last_index,
+                    ..Default::default()
+                };
+                msg.commit = last_index;
+                Some(report)
+            }
+            MessageType::MsgAppendResponse if msg.reject && msg.term == node.raft.term => {
+                // If the rejection is only a delayed one, this costs a repeated
+                // append. The commit index never goes back.
+                if let Some(progress) = node.raft.mut_prs().get_mut(msg.from) {
+                    progress.matched = progress.matched.min(msg.reject_hint);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     /// Handle an incoming message (called from network layer).
-    pub fn handle_message(&self, msg: Message) -> Option<Message> {
+    pub fn handle_message(self: &Arc<Self>, msg: Message) -> Option<Message> {
         match msg {
             Message::Raft(wrapper) => {
                 match wrapper.to_raft_message() {
@@ -1333,203 +1679,84 @@ impl RaftNode {
     /// This is called on the leader when it receives a ForwardedCommand.
     /// For write operations, the leader proposes the command to Raft.
     /// For GET operations, the leader performs a linearizable read using read_index.
-    fn handle_forwarded_command(&self, fwd: crate::network::rpc::ForwardedCommand) {
+    /// The response is sent back to the origin asynchronously.
+    fn handle_forwarded_command(self: &Arc<Self>, fwd: crate::network::rpc::ForwardedCommand) {
         use crate::network::rpc::ForwardResponse;
-        use crate::types::CacheCommand;
 
-        let request_id = fwd.request_id;
-        let origin_node_id = fwd.origin_node_id;
-        let command = fwd.command;
-        let ttl = fwd.ttl;
+        let node = self.clone();
+        tokio::spawn(async move {
+            let request_id = fwd.request_id;
+            let origin_node_id = fwd.origin_node_id;
 
-        debug!(
-            node_id = self.id,
-            request_id = request_id,
-            origin = origin_node_id,
-            ttl = ttl,
-            "FORWARD: Received ForwardedCommand from follower"
-        );
-
-        // TTL check to prevent infinite forwarding loops
-        if ttl == 0 {
-            warn!(
-                node_id = self.id,
-                request_id = request_id,
-                "FORWARD: TTL expired, rejecting"
+            debug!(
+                node_id = node.id,
+                request_id,
+                origin = origin_node_id,
+                ttl = fwd.ttl,
+                "FORWARD: Received ForwardedCommand from follower"
             );
-            let response =
-                Message::ForwardResponse(ForwardResponse::error(request_id, "TTL expired"));
-            let transport = self.transport.clone();
-            tokio::spawn(async move {
-                if let Err(e) = transport.send_message(origin_node_id, response).await {
-                    warn!(error = %e, "Failed to send ForwardResponse (TTL expired)");
+
+            let response = match node.execute_forwarded_command(fwd).await {
+                Ok(value) => ForwardResponse::success_with_value(request_id, value),
+                Err(error) => {
+                    warn!(
+                        node_id = node.id,
+                        request_id,
+                        origin = origin_node_id,
+                        error = %error,
+                        "FORWARD: Command failed"
+                    );
+                    ForwardResponse::error(request_id, error)
                 }
-            });
-            return;
+            };
+
+            if let Err(e) = node
+                .transport
+                .send_message(origin_node_id, Message::ForwardResponse(response))
+                .await
+            {
+                warn!(error = %e, "Failed to send ForwardResponse");
+            }
+        });
+    }
+
+    /// Execute a forwarded command as the leader.
+    ///
+    /// Returns the value for GET operations and None for writes.
+    async fn execute_forwarded_command(
+        &self,
+        fwd: crate::network::rpc::ForwardedCommand,
+    ) -> std::result::Result<Option<Vec<u8>>, String> {
+        // TTL check to prevent infinite forwarding loops
+        if fwd.ttl == 0 {
+            return Err("TTL expired".to_string());
         }
 
         // Check if we're the leader
         if !self.is_leader() {
-            warn!(
-                node_id = self.id,
-                request_id = request_id,
-                leader = ?self.leader_id(),
-                "FORWARD: Not leader, rejecting"
-            );
-            let response = Message::ForwardResponse(ForwardResponse::error(
-                request_id,
-                format!("not leader, leader is {:?}", self.leader_id()),
-            ));
-            let transport = self.transport.clone();
-            tokio::spawn(async move {
-                if let Err(e) = transport.send_message(origin_node_id, response).await {
-                    warn!(error = %e, "Failed to send ForwardResponse (not leader)");
-                }
-            });
-            return;
+            return Err(format!("not leader, leader is {:?}", self.leader_id()));
         }
 
-        // Handle GET operations specially - use linearizable read, not Raft proposal
-        if let CacheCommand::Get { ref key } = command {
-            let key = key.clone();
-            let transport = self.transport.clone();
-            let state_machine = self.state_machine.clone();
-            let node_id = self.id;
+        Self::validate_command(&fwd.command).map_err(|e| e.to_string())?;
 
-            // We already checked is_leader() above, so we can read directly.
-            // For true linearizability, we'd use read_index(), but that requires
-            // the full RaftNode (self) which we can't move into the spawned task.
-            // Since we verified leadership, reading the committed data is safe.
-            tokio::spawn(async move {
-                // Read from storage - we've already verified we're leader
-                let value = state_machine.storage().get(&key).await;
-                let value_bytes = value.map(|v| v.to_vec());
-
-                debug!(
-                    node_id = node_id,
-                    request_id = request_id,
-                    has_value = value_bytes.is_some(),
-                    "FORWARD: GET completed successfully"
-                );
-
-                let response = Message::ForwardResponse(ForwardResponse::success_with_value(
-                    request_id,
-                    value_bytes,
-                ));
-
-                if let Err(e) = transport.send_message(origin_node_id, response).await {
-                    warn!(error = %e, "Failed to send ForwardResponse for GET");
-                }
-            });
-            return;
+        // GET is a linearizable read, not a Raft proposal
+        if let CacheCommand::Get { key } = &fwd.command {
+            self.read_index().await.map_err(|e| e.to_string())?;
+            let value = self.state_machine.storage().get(key).await;
+            return Ok(value.map(|v| v.to_vec()));
         }
 
-        // For write operations, propose the command asynchronously
-        let transport = self.transport.clone();
-        let pending = self.pending.clone();
-        let next_proposal_id = self.next_proposal_id.clone();
-        let node_id = self.id;
-        let node_lock = self.node.clone();
-        let config = self.config.clone();
+        // A node that is shutting down waits for its pending proposals to
+        // drain, so it must not take on new ones here either.
+        if !self.is_accepting_proposals() {
+            return Err(RaftError::NotReady.to_string());
+        }
 
-        // Spawn task to handle the proposal
-        tokio::spawn(async move {
-            // Pre-validate command
-            if let Err(e) = Self::validate_command(&command) {
-                let response =
-                    Message::ForwardResponse(ForwardResponse::error(request_id, e.to_string()));
-                if let Err(e) = transport.send_message(origin_node_id, response).await {
-                    warn!(error = %e, "Failed to send ForwardResponse (validation failed)");
-                }
-                return;
-            }
-
-            // Serialize command
-            let data = match command.to_bytes() {
-                Ok(d) => d,
-                Err(e) => {
-                    let response =
-                        Message::ForwardResponse(ForwardResponse::error(request_id, e.to_string()));
-                    if let Err(e) = transport.send_message(origin_node_id, response).await {
-                        warn!(error = %e, "Failed to send ForwardResponse (serialization failed)");
-                    }
-                    return;
-                }
-            };
-
-            // Generate proposal ID
-            let proposal_id = next_proposal_id.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-
-            // Create completion channel
-            let (tx, rx) = tokio::sync::oneshot::channel();
-
-            // Store pending proposal
-            pending.lock().insert(proposal_id, PendingProposal { tx });
-
-            // Propose to Raft
-            let propose_err = {
-                let mut node = node_lock.lock();
-                let context = proposal_id.to_le_bytes().to_vec();
-                node.propose(context, data).err()
-            };
-
-            if let Some(e) = propose_err {
-                pending.lock().remove(&proposal_id);
-                let response =
-                    Message::ForwardResponse(ForwardResponse::error(request_id, e.to_string()));
-                if let Err(e) = transport.send_message(origin_node_id, response).await {
-                    warn!(error = %e, "Failed to send ForwardResponse (propose failed)");
-                }
-                return;
-            }
-
-            // Wait for commit with timeout
-            let election_timeout_ms = config.election_tick as u64 * config.tick_interval_ms;
-            let min_timeout_ms = 5000u64;
-            let timeout_ms = std::cmp::max(election_timeout_ms * 3, min_timeout_ms);
-            let timeout_duration = std::time::Duration::from_millis(timeout_ms);
-
-            let result = tokio::select! {
-                result = rx => {
-                    match result {
-                        Ok(Ok(_)) => Ok(()),
-                        Ok(Err(e)) => Err(e.to_string()),
-                        Err(_) => Err("proposal dropped".to_string()),
-                    }
-                }
-                _ = tokio::time::sleep(timeout_duration) => {
-                    pending.lock().remove(&proposal_id);
-                    Err("proposal timeout".to_string())
-                }
-            };
-
-            // Send response back to origin
-            let response = match result {
-                Ok(()) => {
-                    debug!(
-                        node_id = node_id,
-                        request_id = request_id,
-                        origin = origin_node_id,
-                        "FORWARD: Command committed successfully"
-                    );
-                    Message::ForwardResponse(ForwardResponse::success(request_id))
-                }
-                Err(e) => {
-                    warn!(
-                        node_id = node_id,
-                        request_id = request_id,
-                        origin = origin_node_id,
-                        error = %e,
-                        "FORWARD: Command failed"
-                    );
-                    Message::ForwardResponse(ForwardResponse::error(request_id, e))
-                }
-            };
-
-            if let Err(e) = transport.send_message(origin_node_id, response).await {
-                warn!(error = %e, "Failed to send ForwardResponse");
-            }
-        });
+        let data = fwd.command.to_bytes().map_err(|e| e.to_string())?;
+        self.submit_proposal(data)
+            .await
+            .map(|_| None)
+            .map_err(|e| e.to_string())
     }
 
     /// Tick the Raft node (called periodically).
@@ -1540,6 +1767,7 @@ impl RaftNode {
         let before_msg_count = node.raft.msgs.len();
 
         node.tick();
+        self.resend_lost_snapshots(&mut node);
 
         let after_term = node.raft.term;
         let after_state = node.raft.state;
@@ -1586,6 +1814,37 @@ impl RaftNode {
         }
     }
 
+    /// Send a snapshot again if the follower does not confirm it.
+    ///
+    /// The leader sends a follower nothing else until then, so a snapshot that got
+    /// lost on the way would leave the follower behind for good.
+    fn resend_lost_snapshots(&self, node: &mut RawNode<RaftStorage>) {
+        let waiting: Vec<NodeId> = if node.raft.state == StateRole::Leader {
+            let progress = node.raft.prs().iter();
+            progress
+                .filter(|(_, progress)| progress.state == ProgressState::Snapshot)
+                .map(|(id, _)| *id)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut unconfirmed = self.unconfirmed_snapshots.lock();
+        unconfirmed.retain(|id, _| waiting.contains(id));
+        for peer_id in waiting {
+            let ticks = unconfirmed.entry(peer_id).or_insert(0);
+            *ticks += 1;
+            if *ticks >= self.config.election_tick * SNAPSHOT_CONFIRM_ELECTION_TIMEOUTS {
+                warn!(
+                    node_id = self.id,
+                    peer_id, "Follower did not confirm a snapshot, sending it again"
+                );
+                unconfirmed.remove(&peer_id);
+                node.report_snapshot(peer_id, SnapshotStatus::Failure);
+            }
+        }
+    }
+
     /// Process ready state (called after tick or message handling).
     ///
     /// CRITICAL FIX: Ensures atomicity of ready -> advance cycle to prevent
@@ -1604,9 +1863,9 @@ impl RaftNode {
     ///
     /// Order of operations follows raft-rs guidelines:
     /// 1. Get ready with minimal lock time
-    /// 2. Persist entries to stable storage (MUST complete before sending messages)
-    /// 3. Persist hard state
-    /// 4. Apply snapshot if any
+    /// 2. Apply snapshot if any (it resets the log, so it comes before entries)
+    /// 3. Persist entries to stable storage (MUST complete before sending messages)
+    /// 4. Persist hard state
     /// 5. Send messages
     /// 6. Apply committed entries to state machine (outside of lock)
     /// 7. Call advance() with lock held to ensure atomicity
@@ -1618,6 +1877,8 @@ impl RaftNode {
     /// step() changes leadership status between ready() and advance().
     #[allow(clippy::await_holding_lock)]
     pub async fn process_ready(&self) {
+        let _ready_guard = self.ready_lock.lock().await;
+
         // Report unreachable peers to Raft before processing ready
         self.report_unreachable_peers();
 
@@ -1640,6 +1901,7 @@ impl RaftNode {
             new_leader,
             new_term,
             snapshot_data_to_apply,
+            read_states,
         ) = {
             let mut node = self.node.lock();
 
@@ -1663,8 +1925,18 @@ impl RaftNode {
             // Must complete before sending messages per raft-rs guidelines.
             let snapshot_data = match self.persist_ready_state(&ready) {
                 Ok(data) => data,
-                Err(()) => return,
+                Err(()) => {
+                    // Raft offers the unpersisted state again with the next Ready,
+                    // but hands out committed entries only once. They are already
+                    // in stable storage, so apply them now.
+                    let committed_entries = ready.take_committed_entries();
+                    drop(node);
+                    self.apply_entries_with_yield(&committed_entries).await;
+                    return;
+                }
             };
+
+            let read_states = ready.take_read_states();
 
             // Extract messages and committed entries (will process outside lock)
             let messages = ready.take_messages();
@@ -1714,6 +1986,7 @@ impl RaftNode {
                 leader,
                 term,
                 snapshot_data,
+                read_states,
             )
         };
         // Lock released here - now safe for step() to run
@@ -1753,6 +2026,20 @@ impl RaftNode {
             );
         }
         self.apply_entries_with_yield(&light_ready_entries).await;
+
+        // Hand confirmed read indexes to the waiting readers
+        for read_state in read_states {
+            let Ok(read_id) = read_state.request_ctx.as_slice().try_into() else {
+                continue;
+            };
+            if let Some(tx) = self
+                .pending_reads
+                .lock()
+                .remove(&u64::from_le_bytes(read_id))
+            {
+                let _ = tx.send(read_state.index);
+            }
+        }
     }
 
     /// Report unreachable peers to Raft based on flow control backpressure.
@@ -1781,30 +2068,10 @@ impl RaftNode {
         &self,
         ready: &raft::Ready,
     ) -> std::result::Result<Option<(u64, u64, bytes::Bytes)>, ()> {
-        // 1. Persist entries FIRST (must complete before sending messages)
-        let entries = ready.entries();
-        if !entries.is_empty() {
-            debug!(
-                node_id = self.id,
-                "PROCESS_READY: Persisting {} entries",
-                entries.len()
-            );
-            if let Err(e) = self.storage.append(entries) {
-                error!(error = %e, "CRITICAL: Failed to append entries, aborting ready processing");
-                return Err(());
-            }
-        }
+        let mut snapshot_data = None;
 
-        // 2. Update hard state if changed
-        if let Some(hs) = ready.hs() {
-            debug!(node_id = self.id, "PROCESS_READY: Persisting hard state");
-            if let Err(e) = self.storage.set_hard_state(hs.clone()) {
-                error!(error = %e, "CRITICAL: Failed to persist hard state, aborting ready processing");
-                return Err(());
-            }
-        }
-
-        // 3. Handle snapshot if any - extract data for async processing outside lock
+        // 1. Apply the snapshot FIRST. Installing it resets the log, and entries
+        // that follow it can arrive in the same Ready.
         if !ready.snapshot().is_empty() {
             let snapshot = ready.snapshot().clone();
             let index = snapshot.get_metadata().index;
@@ -1826,18 +2093,42 @@ impl RaftNode {
 
             // Return snapshot data for state machine restoration outside lock
             if !data.is_empty() && is_valid_snapshot_data(&data) {
-                return Ok(Some((index, term, data)));
+                snapshot_data = Some((index, term, data));
             }
         }
 
-        Ok(None)
+        // 2. Persist entries (must complete before sending messages)
+        let entries = ready.entries();
+        if !entries.is_empty() {
+            debug!(
+                node_id = self.id,
+                "PROCESS_READY: Persisting {} entries",
+                entries.len()
+            );
+            if let Err(e) = self.storage.append(entries) {
+                error!(error = %e, "CRITICAL: Failed to append entries, aborting ready processing");
+                return Err(());
+            }
+        }
+
+        // 3. Update hard state if changed
+        if let Some(hs) = ready.hs() {
+            debug!(node_id = self.id, "PROCESS_READY: Persisting hard state");
+            if let Err(e) = self.storage.set_hard_state(hs.clone()) {
+                error!(error = %e, "CRITICAL: Failed to persist hard state, aborting ready processing");
+                return Err(());
+            }
+        }
+
+        Ok(snapshot_data)
     }
 
     /// Restore the state machine from snapshot data.
     ///
-    /// Deserializes snapshot entries and inserts them into the cache storage,
-    /// skipping expired entries. Uses incremental merge (no invalidate_all)
-    /// to prevent data loss during migrations when followers lag behind.
+    /// Afterwards the cache storage holds exactly the snapshot's entries. Keys
+    /// that are not in the snapshot were deleted before it was taken, so they are
+    /// removed one by one. Clearing the whole cache first would make every key
+    /// unreadable for a while.
     ///
     /// Must be called OUTSIDE the Raft node lock since it uses async storage ops.
     async fn restore_snapshot_to_state_machine(&self, index: u64, term: u64, data: &[u8]) {
@@ -1849,8 +2140,8 @@ impl RaftNode {
             "PROCESS_READY: Restoring state machine from snapshot"
         );
 
-        match deserialize_snapshot_data(data) {
-            Ok(entries) => {
+        match deserialize_snapshot(data) {
+            Ok((entries, extra)) => {
                 let total_entries = entries.len();
                 let entries_before = self.state_machine.storage().entry_count();
 
@@ -1859,34 +2150,33 @@ impl RaftNode {
                 // This prevents data loss during migrations when followers lag behind.
                 self.state_machine.set_snapshot_index(index);
 
-                // IMPORTANT: DO NOT call invalidate_all() here!
-                // Calling invalidate_all() causes data loss during migration because:
-                // 1. Per-shard Raft is enabled, heavy activity causes followers to lag
-                // 2. Leader creates a snapshot for catch-up
-                // 3. Follower installs snapshot: invalidate_all() clears ALL data
-                // 4. Snapshot data is restored, but excludes writes made after snapshot
-                // 5. Data written via shard.put() after snapshot was taken is lost
-                //
-                // Instead, we just overwrite with snapshot entries. Post-snapshot log
-                // replay will handle any deletes that occurred after the snapshot.
+                // Everything written after the snapshot follows in the log, so this
+                // does not lose any later write.
+                let snapshot_keys: HashSet<&[u8]> =
+                    entries.iter().map(|entry| entry.key.as_ref()).collect();
+                let deleted_keys: Vec<_> = self
+                    .state_machine
+                    .storage()
+                    .iter()
+                    .map(|(key, _)| key)
+                    .filter(|key| !snapshot_keys.contains(key.as_ref().as_ref()))
+                    .collect();
+                for key in &deleted_keys {
+                    self.state_machine.storage().invalidate(key).await;
+                }
 
-                // Insert entries from snapshot, filtering expired ones
                 let mut inserted_count = 0;
                 let mut skipped_expired = 0;
 
                 for entry in entries {
                     if entry.is_expired() {
                         skipped_expired += 1;
-                        debug!(
-                            node_id = self.id,
-                            key_len = entry.key.len(),
-                            expires_at_ms = ?entry.expires_at_ms,
-                            "PROCESS_READY: Skipping expired entry from snapshot"
-                        );
-                        continue;
+                    } else {
+                        inserted_count += 1;
                     }
 
                     if let Some(expires_at_ms) = entry.expires_at_ms {
+                        // Removes the older value if the entry has expired
                         self.state_machine
                             .storage()
                             .insert_with_expiration(entry.key, entry.value, expires_at_ms)
@@ -1897,8 +2187,12 @@ impl RaftNode {
                             .insert(entry.key, entry.value)
                             .await;
                     }
-                    inserted_count += 1;
                 }
+
+                self.state_machine
+                    .restore_snapshot_extension(index, term, &extra)
+                    .await;
+                self.connect_added_members().await;
 
                 // Update state machine applied index/term
                 // Note: The state machine will skip applying entries <= this index
@@ -1927,7 +2221,7 @@ impl RaftNode {
                     skipped_expired,
                     entries_before,
                     entries_after,
-                    "PROCESS_READY: State machine restored from snapshot (incremental merge)"
+                    "PROCESS_READY: State machine restored from snapshot"
                 );
             }
             Err(e) => {
@@ -1973,6 +2267,8 @@ impl RaftNode {
 
         if new_leader != raft::INVALID_ID {
             if new_leader != old_leader || !had_leader {
+                // The new leader's log decides what became of old proposals
+                self.clear_fenced();
                 if new_leader == self.id {
                     debug!(
                         node_id = self.id,
@@ -2074,6 +2370,9 @@ impl RaftNode {
         // Handle ConfChange entries (membership changes)
         if entry.get_entry_type() == EntryType::EntryConfChange {
             self.apply_conf_change(entry).await;
+            // Advance the applied index like for any other entry. Readers wait
+            // for it to reach the commit index.
+            self.state_machine.apply(entry.index, entry.term, &[]).await;
             return;
         }
 
@@ -2108,14 +2407,7 @@ impl RaftNode {
             cc.context.len()
         );
 
-        // Extract peer address from context if present
-        let peer_addr: Option<std::net::SocketAddr> = if !cc.context.is_empty() {
-            String::from_utf8(cc.context.to_vec())
-                .ok()
-                .and_then(|s| s.parse().ok())
-        } else {
-            None
-        };
+        let peer_addr = self.note_member_addr(&cc);
 
         // Apply the conf change to the raft node
         let conf_state = {
@@ -2174,50 +2466,84 @@ impl RaftNode {
         self.record_checkpoint_entry();
     }
 
+    /// Note the address that a membership change carries, for snapshots.
+    ///
+    /// Returns the address if there is one.
+    fn note_member_addr(&self, cc: &ConfChange) -> Option<std::net::SocketAddr> {
+        let addr = std::str::from_utf8(&cc.context)
+            .ok()
+            .and_then(|s| s.parse().ok());
+        let is_removed = cc.get_change_type() == raft::prelude::ConfChangeType::RemoveNode;
+        if is_removed {
+            self.state_machine.set_member_addr(cc.node_id, None);
+        } else if addr.is_some() {
+            self.state_machine.set_member_addr(cc.node_id, addr);
+        }
+        addr
+    }
+
     /// Apply a normal (cache command) entry.
     async fn apply_normal_entry(&self, entry: &raft::prelude::Entry) {
-        // Extract proposal ID from context
-        let proposal_id = if entry.context.len() >= 8 {
-            let bytes: [u8; 8] = entry.context[..8].try_into().unwrap_or([0; 8]);
-            u64::from_le_bytes(bytes)
-        } else {
-            0
-        };
-        debug!("APPLY_ENTRY: Entry has proposal_id={}", proposal_id);
-
         // Apply to state machine
-        self.state_machine
+        let slot_moved = self
+            .state_machine
             .apply(entry.index, entry.term, &entry.data)
             .await;
 
         // Track entry for checkpoint threshold
         self.record_checkpoint_entry();
 
-        // Notify pending proposal if exists
-        if proposal_id > 0 {
-            if let Some(pending) = self.pending.lock().remove(&proposal_id) {
-                debug!(
-                    node_id = self.id,
-                    "APPLY_ENTRY: Notifying proposal_id={}", proposal_id
-                );
-                let _ = pending.tx.send(Ok(ProposalResult {
-                    index: entry.index,
-                    term: entry.term,
-                }));
-            } else {
-                debug!(
-                    node_id = self.id,
-                    "APPLY_ENTRY: proposal_id={} not found in pending (possibly from another node)",
-                    proposal_id
-                );
-            }
+        // Notify the pending proposal, if this node made it
+        let Some((proposal_id, origin)) = decode_proposal_context(&entry.context) else {
+            return;
+        };
+        if origin != self.id {
+            return;
         }
+
+        // Our entries are being committed again, so a timed-out proposal is no
+        // longer in an unknown state: it is applied by now or follows in order.
+        self.clear_fenced();
+
+        if let Some(pending) = self.pending.lock().remove(&proposal_id) {
+            debug!(
+                node_id = self.id,
+                "APPLY_ENTRY: Notifying proposal_id={}", proposal_id
+            );
+            let _ = pending.tx.send(Ok(ProposalResult {
+                index: entry.index,
+                term: entry.term,
+                slot_moved,
+            }));
+        }
+    }
+
+    /// Ask the tick loop to call `process_ready` now instead of at the next tick.
+    ///
+    /// Callers do not process the Ready themselves: a caller can be cancelled at
+    /// any await, and the entries of a half-processed Ready would be lost.
+    fn wake(&self) {
+        self.ready_notify.read().notify_one();
+    }
+
+    /// Wait until there may be something for `process_ready` to do.
+    pub async fn ready_requested(&self) {
+        let ready_notify = self.ready_notify.read().clone();
+        ready_notify.notified().await;
+    }
+
+    /// Use a notifier shared with other nodes that run in the same tick loop.
+    pub fn set_ready_notify(&self, ready_notify: Arc<Notify>) {
+        *self.ready_notify.write() = ready_notify;
     }
 
     /// Run the Raft tick loop.
     pub async fn run_tick_loop(self: Arc<Self>, mut shutdown_rx: mpsc::Receiver<()>) {
         let tick_interval = Duration::from_millis(self.config.tick_interval_ms);
         let mut interval = tokio::time::interval(tick_interval);
+        // Do not make up for ticks missed during a long step. This node would start an
+        // election at once although the leader's heartbeats have arrived.
+        interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         loop {
             tokio::select! {
@@ -2225,6 +2551,10 @@ impl RaftNode {
                     self.tick();
                     self.process_ready().await;
                     // Force yield so async send tasks get a chance to run
+                    tokio::task::yield_now().await;
+                }
+                _ = self.ready_requested() => {
+                    self.process_ready().await;
                     tokio::task::yield_now().await;
                 }
                 _ = shutdown_rx.recv() => {
@@ -2287,7 +2617,6 @@ impl RaftNode {
     /// 3. Processes final ready state
     /// 4. Shuts down transport
     /// 5. Optionally creates a final snapshot
-    #[allow(clippy::await_holding_lock)]
     pub async fn shutdown(self: Arc<Self>) -> Result<()> {
         debug!(node_id = self.id, "Starting graceful shutdown");
 
@@ -2323,33 +2652,22 @@ impl RaftNode {
         self.transport.shutdown().await;
         debug!(node_id = self.id, "Transport shutdown complete");
 
-        // Step 5: Optionally create final snapshot
-        if let Some(checkpoint_mgr) = self.checkpoint_manager.read().as_ref() {
-            if self.should_create_snapshot() {
-                let index = self.applied_index();
-                match checkpoint_mgr.create_snapshot(index, self.term()).await {
-                    Ok(metadata) => {
-                        debug!(
-                            node_id = self.id,
-                            index = metadata.raft_index,
-                            "Created shutdown snapshot"
-                        );
-                        // Compact the log after shutdown snapshot
-                        if let Err(e) = self.storage.compact(index) {
-                            debug!(
-                                node_id = self.id,
-                                error = %e,
-                                "Failed to compact log during shutdown (non-fatal)"
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        warn!(
-                            node_id = self.id,
-                            error = %e,
-                            "Failed to create shutdown snapshot"
-                        );
-                    }
+        // Step 5: Optionally create final snapshot (this also compacts the log)
+        if self.should_create_snapshot() {
+            match self.create_snapshot().await {
+                Ok(metadata) => {
+                    debug!(
+                        node_id = self.id,
+                        index = metadata.raft_index,
+                        "Created shutdown snapshot"
+                    );
+                }
+                Err(e) => {
+                    warn!(
+                        node_id = self.id,
+                        error = %e,
+                        "Failed to create shutdown snapshot"
+                    );
                 }
             }
         }
@@ -2401,7 +2719,7 @@ impl std::fmt::Debug for RaftNode {
 /// to query the current applied state.
 impl RaftStateProvider for Arc<RaftNode> {
     fn get_applied_state(&self) -> (u64, u64) {
-        (self.applied_index(), self.term())
+        self.state_machine().applied_state()
     }
 }
 
@@ -2428,5 +2746,281 @@ mod tests {
     fn test_validate_valid_command() {
         let cmd = CacheCommand::put(b"key".to_vec(), b"value".to_vec());
         assert!(RaftNode::validate_command(&cmd).is_ok());
+    }
+
+    #[test]
+    fn test_proposal_context_identifies_the_proposer() {
+        let context = encode_proposal_context(7, 2);
+        assert_eq!(decode_proposal_context(&context), Some((7, 2)));
+
+        // Leaders append no-op entries without a context
+        assert_eq!(decode_proposal_context(&[]), None);
+    }
+
+    /// The log can be lost or end before the checkpoint. New entries get the same
+    /// indexes again, and the state machine must not skip them.
+    #[tokio::test]
+    async fn test_checkpoint_newer_than_the_log_does_not_hide_new_entries() {
+        let state_machine = create_state_machine();
+        state_machine.set_recovered_state(50, 3);
+        let node = RaftNode::new(
+            1,
+            vec![1],
+            RaftConfig {
+                applied: 50,
+                ..RaftConfig::fast_for_tests()
+            },
+            state_machine.clone(),
+            "127.0.0.1:0".to_string(),
+        )
+        .unwrap();
+        node.recover_from_raft_storage().await.unwrap();
+        assert_eq!(node.applied_index(), 0);
+
+        let (_shutdown_tx, shutdown_rx) = mpsc::channel(1);
+        tokio::spawn(node.clone().run_tick_loop(shutdown_rx));
+        while !node.is_leader() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        node.propose(CacheCommand::put(b"k".to_vec(), b"v".to_vec()))
+            .await
+            .unwrap();
+        assert!(state_machine.storage().contains(b"k"));
+    }
+
+    /// A snapshot replaces the log entries that carry the addresses of new members.
+    #[tokio::test]
+    async fn test_snapshot_carries_the_addresses_of_added_members() {
+        use raft::prelude::ConfChangeType::{AddLearnerNode, RemoveNode};
+
+        let new_node = |id| {
+            RaftNode::new(
+                id,
+                vec![1],
+                RaftConfig::fast_for_tests(),
+                create_state_machine(),
+                "127.0.0.1:0".to_string(),
+            )
+            .unwrap()
+        };
+        let leader = new_node(1);
+        let (_shutdown_tx, shutdown_rx) = mpsc::channel(1);
+        tokio::spawn(leader.clone().run_tick_loop(shutdown_rx));
+        while !leader.is_leader() || leader.applied_index() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let addr = |port| std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let timeout = Duration::from_secs(5);
+        for (change, id, addr) in [
+            (AddLearnerNode, 2, Some(addr(9002))),
+            (AddLearnerNode, 3, Some(addr(9003))),
+            (AddLearnerNode, 4, Some(addr(9004))),
+            (RemoveNode, 4, None),
+        ] {
+            let changed = leader.change_membership(change, id, addr, timeout).await;
+            changed.unwrap();
+        }
+        leader.compact_log(0).await.unwrap();
+
+        let behind = new_node(3);
+        let snapshot = leader.storage.get_snapshot();
+        let metadata = snapshot.get_metadata();
+        behind
+            .restore_snapshot_to_state_machine(metadata.index, metadata.term, &snapshot.data)
+            .await;
+        assert_eq!(behind.transport.get_peer(2), Some(addr(9002)));
+        assert_eq!(behind.transport.get_peer(3), None, "that is itself");
+        assert_eq!(behind.transport.get_peer(4), None, "it was removed");
+    }
+
+    /// Raft drops a change while another one is in progress. The caller has to know.
+    #[tokio::test]
+    async fn test_second_membership_change_is_not_dropped_silently() {
+        use raft::prelude::ConfChangeType::AddLearnerNode;
+
+        let node = RaftNode::new(
+            1,
+            vec![1],
+            RaftConfig::fast_for_tests(),
+            create_state_machine(),
+            "127.0.0.1:0".to_string(),
+        )
+        .unwrap();
+        let (_shutdown_tx, shutdown_rx) = mpsc::channel(1);
+        tokio::spawn(node.clone().run_tick_loop(shutdown_rx));
+        while !node.is_leader() || node.applied_index() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        node.submit_conf_change(AddLearnerNode, 2, None).unwrap();
+        assert!(matches!(
+            node.submit_conf_change(AddLearnerNode, 3, None),
+            Err(Error::Raft(RaftError::ConfigChangeInProgress))
+        ));
+
+        node.change_membership(AddLearnerNode, 3, None, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let mut learners = node.learners();
+        learners.sort_unstable();
+        assert_eq!(learners, vec![2, 3]);
+    }
+
+    /// Compressing a large cache takes longer than the followers wait for a
+    /// heartbeat.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_node_keeps_working_while_it_creates_a_snapshot() {
+        let state_machine = create_state_machine();
+        let node = RaftNode::new(
+            1,
+            vec![1],
+            RaftConfig::fast_for_tests(),
+            state_machine.clone(),
+            "127.0.0.1:0".to_string(),
+        )
+        .unwrap();
+        let (_shutdown_tx, shutdown_rx) = mpsc::channel(1);
+        tokio::spawn(node.clone().run_tick_loop(shutdown_rx));
+        while !node.is_leader() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let value: Vec<u8> = (0..1_000_000).map(|_| rand::random()).collect();
+        let value = Bytes::from(value);
+        for i in 0..100 {
+            let key = format!("k{i}").into();
+            state_machine.storage().insert(key, value.clone()).await;
+        }
+
+        let compacting = tokio::spawn({
+            let node = node.clone();
+            async move { node.compact_log(0).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut writes = 0;
+        while !compacting.is_finished() {
+            node.propose(CacheCommand::put(b"k".to_vec(), b"v".to_vec()))
+                .await
+                .unwrap();
+            writes += 1;
+        }
+        assert!(
+            writes > 1,
+            "nothing was written while the snapshot was made"
+        );
+    }
+
+    /// Compressing a cache that is too large for a snapshot takes long and fails each
+    /// time.
+    #[tokio::test]
+    async fn test_failed_snapshot_is_not_tried_again_at_once() {
+        let state_machine = create_state_machine();
+        let addr = "127.0.0.1:0".to_string();
+        let config = RaftConfig::fast_for_tests();
+        let node = RaftNode::new(1, vec![1], config, state_machine.clone(), addr).unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        node.init_checkpoint_manager(CheckpointConfig {
+            log_threshold: 0,
+            ..CheckpointConfig::new(dir.path())
+        })
+        .unwrap();
+        assert!(node.should_create_snapshot());
+
+        let value: Vec<u8> = (0..1_000_000).map(|_| rand::random()).collect();
+        let value = Bytes::from(value);
+        // More than the 512MB a snapshot may have
+        for i in 0..600 {
+            let key = format!("k{i}").into();
+            state_machine.storage().insert(key, value.clone()).await;
+        }
+        assert!(node.create_snapshot().await.is_err());
+        assert!(!node.should_create_snapshot());
+    }
+
+    /// Checkpoint files only contain the cache entries.
+    #[cfg(feature = "rocksdb-storage")]
+    #[tokio::test]
+    async fn test_topology_claim_survives_a_restart_from_a_checkpoint() {
+        use crate::types::TopologyClaim;
+
+        async fn claim(node: &RaftNode, epoch: u64) -> TopologyClaim {
+            let claim = TopologyClaim {
+                epoch,
+                node_id: 1,
+                nonce: epoch,
+            };
+            node.propose(CacheCommand::ClaimTopologyEpoch(claim))
+                .await
+                .unwrap();
+            claim
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let start = |state_machine: &Arc<CacheStateMachine>| {
+            let path = dir.path().join("raft").to_string_lossy().to_string();
+            let config = RaftConfig {
+                storage_type: RaftStorageType::RocksDb(crate::config::RocksDbConfig::new(path)),
+                applied: state_machine.applied_index(),
+                ..RaftConfig::fast_for_tests()
+            };
+            let addr = "127.0.0.1:0".to_string();
+            RaftNode::new(1, vec![1], config, state_machine.clone(), addr).unwrap()
+        };
+
+        let mut last_claim = TopologyClaim::default();
+        let mut checkpoint = (0, 0);
+        for epoch in [5, 6, 7] {
+            let state_machine = create_state_machine();
+            state_machine.set_recovered_state(checkpoint.0, checkpoint.1);
+            let node = start(&state_machine);
+            node.recover_from_raft_storage().await.unwrap();
+            assert_eq!(state_machine.topology_claim(), last_claim);
+
+            let (shutdown_tx, shutdown_rx) = mpsc::channel(1);
+            let ticking = tokio::spawn(node.clone().run_tick_loop(shutdown_rx));
+            while !node.is_leader() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            last_claim = claim(&node, epoch).await;
+            if epoch == 5 {
+                // Only the snapshot has it then. The next one stays in the log.
+                node.compact_log(0).await.unwrap();
+            }
+            checkpoint = state_machine.applied_state();
+            drop(shutdown_tx);
+            ticking.await.unwrap();
+        }
+    }
+
+    /// Installing a large snapshot can stop the tick loop for a while. The time that
+    /// has passed says nothing about the leader, whose heartbeats have arrived.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_node_does_not_campaign_after_a_pause() {
+        let config = RaftConfig {
+            tick_interval_ms: 100,
+            election_tick: 10,
+            ..RaftConfig::fast_for_tests()
+        };
+        let addr = "127.0.0.1:0".to_string();
+        let node = RaftNode::new(1, vec![1, 2], config, create_state_machine(), addr).unwrap();
+        let heartbeat = || RaftMessage {
+            msg_type: raft::prelude::MessageType::MsgHeartbeat,
+            from: 2,
+            to: 1,
+            term: 1,
+            ..Default::default()
+        };
+        node.step(heartbeat()).unwrap();
+        let (_shutdown_tx, shutdown_rx) = mpsc::channel(1);
+        tokio::spawn(node.clone().run_tick_loop(shutdown_rx));
+
+        let ready_guard = node.ready_lock.lock().await;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            node.step(heartbeat()).unwrap();
+        }
+        drop(ready_guard);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(node.node.lock().raft.state, StateRole::Follower);
     }
 }

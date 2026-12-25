@@ -427,6 +427,12 @@ impl CheckpointManager {
         Ok(u64::MAX)
     }
 
+    /// Record that a step needed for a snapshot has failed, see
+    /// `CheckpointConfig::error_backoff`.
+    pub(crate) fn record_failure(&self) {
+        *self.last_error_time.write() = Some(Instant::now());
+    }
+
     /// Check if a snapshot should be created.
     pub fn should_snapshot(&self) -> bool {
         if !self.config.enabled {

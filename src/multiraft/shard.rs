@@ -11,10 +11,10 @@
 //!   replication across nodes. Writes are proposed to Raft and committed
 //!   before being applied to local storage.
 
-use crate::cache::storage::CacheStorage;
+use crate::cache::storage::{CacheStorage, StoredRead};
 use crate::config::CacheConfig;
-use crate::error::Result;
-use crate::types::{CacheCommand, NodeId};
+use crate::error::{Error, Result};
+use crate::types::{CacheCommand, NodeId, ProposalResult};
 use bytes::Bytes;
 use parking_lot::RwLock;
 use std::collections::HashSet;
@@ -44,6 +44,9 @@ pub struct ShardConfig {
 
     /// Default TTL for entries.
     pub default_ttl: Option<Duration>,
+
+    /// Default time-to-idle for entries.
+    pub default_tti: Option<Duration>,
 }
 
 impl ShardConfig {
@@ -55,6 +58,7 @@ impl ShardConfig {
             replicas: 3,
             max_capacity: 100_000,
             default_ttl: None,
+            default_tti: None,
         }
     }
 
@@ -170,6 +174,10 @@ pub struct Shard {
     /// When Some, writes are proposed through Raft consensus.
     /// When None, writes go directly to local storage (Phase 1 behavior).
     raft_node: RwLock<Option<Arc<ShardRaftNode>>>,
+
+    /// Without Raft there is no log that orders the writes. An import first looks
+    /// if the key is there, so it takes this lock exclusively.
+    import_lock: tokio::sync::RwLock<()>,
 }
 
 impl Shard {
@@ -178,8 +186,11 @@ impl Shard {
         use std::net::{IpAddr, Ipv4Addr, SocketAddr};
         // Create cache storage for this shard (placeholder address, not used for Raft)
         let placeholder_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-        let cache_config =
-            CacheConfig::new(0, placeholder_addr).with_max_capacity(config.max_capacity);
+        let cache_config = CacheConfig {
+            default_ttl: config.default_ttl,
+            default_tti: config.default_tti,
+            ..CacheConfig::new(0, placeholder_addr).with_max_capacity(config.max_capacity)
+        };
 
         let storage = Arc::new(CacheStorage::new(&cache_config));
 
@@ -194,6 +205,7 @@ impl Shard {
             applied_index: AtomicU64::new(0),
             is_local_leader: RwLock::new(false),
             raft_node: RwLock::new(None),
+            import_lock: tokio::sync::RwLock::new(()),
         })
     }
 
@@ -210,6 +222,7 @@ impl Shard {
             applied_index: AtomicU64::new(0),
             is_local_leader: RwLock::new(false),
             raft_node: RwLock::new(None),
+            import_lock: tokio::sync::RwLock::new(()),
         }
     }
 
@@ -318,6 +331,12 @@ impl Shard {
 
     /// Apply a command to this shard (called by Raft state machine).
     pub async fn apply(&self, command: &CacheCommand) {
+        let (_import_guard, _write_guard) = match command {
+            CacheCommand::Import { .. } | CacheCommand::RevokeImport { .. } => {
+                (Some(self.import_lock.write().await), None)
+            }
+            _ => (None, Some(self.import_lock.read().await)),
+        };
         match command {
             CacheCommand::Put {
                 key,
@@ -327,31 +346,48 @@ impl Shard {
                 let key = Bytes::from(key.clone());
                 let value = Bytes::from(value.clone());
                 if let Some(expires_at_ms) = expires_at_ms {
-                    // Calculate remaining TTL from absolute expiration time
-                    let now_ms = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as u64;
-
-                    if *expires_at_ms > now_ms {
-                        let remaining_ttl_ms = *expires_at_ms - now_ms;
-                        self.storage
-                            .insert_with_ttl(key, value, Duration::from_millis(remaining_ttl_ms))
-                            .await;
-                    }
-                    // If already expired, skip insertion
+                    // Removes the key if the entry has already expired
+                    self.storage
+                        .insert_with_expiration(key, value, *expires_at_ms)
+                        .await;
                 } else {
                     self.storage.insert(key, value).await;
                 }
             }
-            CacheCommand::Delete { key } => {
+            // Without Raft no other node uses this shard, so the slot is still released
+            CacheCommand::Delete { key } | CacheCommand::DeleteReleased { key, .. } => {
                 self.storage.invalidate(key).await;
+            }
+            CacheCommand::ClearReleasedSlot(slot) => {
+                self.storage
+                    .clear_slot(slot.slot_id, slot.total_slots)
+                    .await;
             }
             CacheCommand::Clear => {
                 self.storage.invalidate_all();
             }
-            CacheCommand::Get { .. } => {
-                // Get is read-only, no state change needed
+            CacheCommand::Import {
+                key,
+                value,
+                expires_at_ms,
+            } => {
+                self.storage
+                    .import(
+                        Bytes::from(key.clone()),
+                        Bytes::from(value.clone()),
+                        *expires_at_ms,
+                    )
+                    .await;
+            }
+            CacheCommand::RevokeImport { key } => {
+                self.storage.revoke_import(key).await;
+            }
+            CacheCommand::Get { .. }
+            | CacheCommand::ClaimTopologyEpoch(_)
+            | CacheCommand::ReleaseSlot(_)
+            | CacheCommand::AcquireSlot(_) => {
+                // Get is read-only, topology claims go to the main Raft group, and
+                // without Raft no other node writes to this shard
             }
         }
         self.applied_index.fetch_add(1, Ordering::Relaxed);
@@ -433,8 +469,8 @@ impl Shard {
             members: self.members(),
             entry_count: self.storage.entry_count(),
             size_bytes: self.storage.weighted_size(),
-            term: self.term(),
-            commit_index: self.commit_index(),
+            term: self.raft_term(),
+            commit_index: self.raft_commit_index(),
         }
     }
 
@@ -498,8 +534,7 @@ impl Shard {
                 expires_at_ms,
             };
 
-            raft_node.propose(cmd).await?;
-            Ok(())
+            Self::check_slot(raft_node.propose(cmd).await?)
         } else {
             // Phase 1: Direct local write
             if let Some(ttl) = ttl {
@@ -523,8 +558,7 @@ impl Shard {
         if let Some(raft_node) = maybe_raft_node {
             // Phase 2: Propose through Raft
             let cmd = CacheCommand::Delete { key: key.to_vec() };
-            raft_node.propose(cmd).await?;
-            Ok(())
+            Self::check_slot(raft_node.propose(cmd).await?)
         } else {
             // Phase 1: Direct local delete
             self.storage.invalidate(key).await;
@@ -552,6 +586,38 @@ impl Shard {
             self.applied_index.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
+    }
+
+    /// Run a write command on this shard.
+    ///
+    /// If Raft is enabled, proposes the command and waits for commit. This
+    /// returns `NotLeader` if another node leads the shard, and `SlotMoved` if the
+    /// shard has given the key's slot away. A Delete is done nevertheless.
+    /// If Raft is not enabled, applies it to local storage (Phase 1).
+    pub async fn execute_write(&self, command: CacheCommand) -> Result<()> {
+        if let Some(raft_node) = self.raft_node() {
+            return Self::check_slot(raft_node.propose(command).await?);
+        }
+        self.apply(&command).await;
+        Ok(())
+    }
+
+    /// Fail if the key's slot belongs to another shard by now.
+    fn check_slot(result: ProposalResult) -> Result<()> {
+        match result.slot_moved {
+            Some(epoch) => Err(Error::SlotMoved { epoch }),
+            None => Ok(()),
+        }
+    }
+
+    /// Read a key after confirming that this node still leads the shard.
+    ///
+    /// Without Raft, the local storage is the only copy (Phase 1).
+    pub async fn consistent_get(&self, key: &[u8]) -> Result<StoredRead> {
+        if let Some(raft_node) = self.raft_node() {
+            raft_node.raft_node().read_index().await?;
+        }
+        Ok(self.storage.read(key).await)
     }
 
     /// Get the Raft leader for this shard.
@@ -744,5 +810,29 @@ mod tests {
         assert_eq!(config.replicas, 5);
         assert_eq!(config.max_capacity, 500_000);
         assert_eq!(config.default_ttl, Some(Duration::from_secs(3600)));
+    }
+
+    /// A client can write a key just when a migration copies its old value.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_import_without_raft_never_replaces_a_write() {
+        let shard = std::sync::Arc::new(Shard::new(ShardConfig::new(0, 1)).await.unwrap());
+        for i in 0..2000 {
+            let key = format!("k{i}").into_bytes();
+            let import = CacheCommand::Import {
+                key: key.clone(),
+                value: b"old".to_vec(),
+                expires_at_ms: None,
+            };
+            let importing = tokio::spawn({
+                let shard = shard.clone();
+                async move { shard.execute_write(import).await }
+            });
+            shard
+                .execute_write(CacheCommand::put(key.clone(), b"new".to_vec()))
+                .await
+                .unwrap();
+            importing.await.unwrap().unwrap();
+            assert_eq!(shard.storage().get(&key).await, Some("new".into()), "k{i}");
+        }
     }
 }

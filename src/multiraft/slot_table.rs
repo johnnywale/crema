@@ -20,6 +20,7 @@
 //! ```
 
 use super::shard::ShardId;
+use crate::network::rpc::MigratingSlot;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -346,6 +347,9 @@ impl SlotTable {
     }
 
     /// Get the current epoch (lock-free).
+    ///
+    /// It may belong to a later table than an owner read before. Use `route` if both
+    /// have to match.
     pub fn epoch(&self) -> Epoch {
         Epoch(self.epoch.load(AtomicOrdering::SeqCst))
     }
@@ -373,8 +377,9 @@ impl SlotTable {
     /// Route a key to its shard.
     pub fn route(&self, key: &[u8]) -> RouteResult {
         let slot_id = Self::compute_slot_for(key, self.total_slots);
-        let epoch = self.epoch();
         let slots = self.slots.read();
+        // While holding the lock, so that the owner is the one at this epoch
+        let epoch = self.epoch();
         let assignment = &slots[slot_id as usize];
 
         RouteResult {
@@ -418,6 +423,39 @@ impl SlotTable {
             .iter()
             .filter(|a| a.owner == shard_id)
             .count()
+    }
+
+    /// Count the slots that still depend on a shard's data: those it owns and
+    /// those still being migrated away from it.
+    pub fn slots_remaining_on_shard(&self, shard_id: ShardId) -> usize {
+        self.slots
+            .read()
+            .iter()
+            .filter(|a| {
+                a.owner == shard_id
+                    || matches!(a.state, SlotState::Migrating { from, .. } if from == shard_id)
+            })
+            .count()
+    }
+
+    /// Move the epoch forward to at least this value.
+    pub fn advance_epoch_to(&self, epoch: u64) {
+        self.epoch.fetch_max(epoch, AtomicOrdering::SeqCst);
+    }
+
+    /// Check if data that is still to be copied to a shard comes from a shard that
+    /// `can_return_to` rejects.
+    ///
+    /// Such slots cannot be moved on yet: a slot remembers only one source.
+    pub fn has_stranded_incoming_slots(
+        &self,
+        shard_id: ShardId,
+        can_return_to: impl Fn(ShardId) -> bool,
+    ) -> bool {
+        self.slots.read().iter().any(|a| {
+            a.owner == shard_id
+                && matches!(a.state, SlotState::Migrating { from, .. } if !can_return_to(from))
+        })
     }
 
     /// Reassign slots to a new owner, incrementing the epoch.
@@ -502,7 +540,6 @@ impl SlotTable {
         }
 
         let new_num_shards = num_shards + 1;
-        let target_per_shard = self.total_slots / new_num_shards;
 
         // Count current slots per shard
         let mut shard_counts: HashMap<ShardId, usize> = HashMap::new();
@@ -510,9 +547,19 @@ impl SlotTable {
             *shard_counts.entry(assignment.owner).or_insert(0) += 1;
         }
 
+        // Share the slots among the shards that own some. num_shards also counts
+        // shards that were removed.
+        let target_per_shard = self.total_slots / (shard_counts.len() + 1);
+
         // Find slots to steal from shards that have more than target
         let mut slots_to_move = Vec::new();
         for (i, assignment) in slots.iter().enumerate() {
+            // A slot that is still migrating has data on two shards. Moving it
+            // again would forget the first one and lose what is left there.
+            if assignment.state.is_migrating() {
+                continue;
+            }
+
             let shard = assignment.owner;
             let count = shard_counts.get(&shard).copied().unwrap_or(0);
 
@@ -588,19 +635,6 @@ impl SlotTable {
     ) -> HashMap<ShardId, Vec<SlotId>> {
         let slots = self.slots.read();
 
-        // Get all slots owned by the shard being removed
-        let owned_slots: Vec<SlotId> = slots
-            .iter()
-            .enumerate()
-            .filter_map(|(i, a)| {
-                if a.owner == shard_id {
-                    Some(i as SlotId)
-                } else {
-                    None
-                }
-            })
-            .collect();
-
         // Filter out the shard being removed from targets (in case caller included it)
         let remaining_shards: Vec<ShardId> = target_shards
             .iter()
@@ -613,9 +647,18 @@ impl SlotTable {
         }
 
         let mut result: HashMap<ShardId, Vec<SlotId>> = HashMap::new();
-        for (i, slot) in owned_slots.into_iter().enumerate() {
-            let target = remaining_shards[i % remaining_shards.len()];
-            result.entry(target).or_default().push(slot);
+        let owned_slots = slots
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.owner == shard_id);
+        for (i, (slot, assignment)) in owned_slots.enumerate() {
+            // Return a slot that is still migrating to the shard it came from.
+            // That shard holds the entries that were not copied yet.
+            let target = match assignment.state {
+                SlotState::Migrating { from, .. } if remaining_shards.contains(&from) => from,
+                _ => remaining_shards[i % remaining_shards.len()],
+            };
+            result.entry(target).or_default().push(slot as SlotId);
         }
 
         result
@@ -677,14 +720,8 @@ impl SlotTable {
                         info.outgoing_slots.push(slot_id);
                     }
                 }
-                SlotState::Imported { from, .. } => {
-                    ensure_shard_entry(&mut shard_info, *from);
-
-                    if let Some(info) = shard_info.get_mut(from) {
-                        info.outgoing_slots.push(slot_id);
-                    }
-                }
-                SlotState::Stable => {}
+                // The migration is complete, nothing leaves the source any more
+                SlotState::Imported { .. } | SlotState::Stable => {}
             }
         }
 
@@ -713,9 +750,55 @@ impl SlotTable {
             };
         }
 
-        // Update epoch
+        // Update epoch (never move it back)
         self.epoch
-            .store(reassignment.new_epoch.value(), AtomicOrdering::SeqCst);
+            .fetch_max(reassignment.new_epoch.value(), AtomicOrdering::SeqCst);
+    }
+
+    /// Take over the assignments of another node's newer table.
+    ///
+    /// `migrating` names the shard that a slot's data still has to be copied from.
+    /// The data of every other slot is already at its owner. The previous owner in
+    /// this table does not tell where the data is, because the slot may have moved
+    /// more than once since this table was up to date.
+    ///
+    /// Returns the migrations that are new to this table as (slot, from, to).
+    pub fn adopt(
+        &self,
+        epoch: Epoch,
+        owners: &[(SlotId, ShardId)],
+        migrating: &[MigratingSlot],
+    ) -> Vec<(SlotId, ShardId, ShardId)> {
+        let sources: HashMap<SlotId, &MigratingSlot> =
+            migrating.iter().map(|m| (m.slot_id, m)).collect();
+        let mut slots = self.slots.write();
+        let mut new_migrations = Vec::new();
+
+        for &(slot_id, owner) in owners {
+            let assignment = &mut slots[slot_id as usize];
+            let is_same_owner = assignment.owner == owner;
+            match sources.get(&slot_id) {
+                // This table may even know already that the migration is complete
+                Some(m) if is_same_owner && assignment.state.source_shard() == Some(m.from) => {}
+                Some(m) => {
+                    *assignment = SlotAssignment {
+                        owner,
+                        state: SlotState::Migrating {
+                            from: m.from,
+                            started_at: m.started_at,
+                            keys_remaining: 0,
+                        },
+                    };
+                    new_migrations.push((slot_id, m.from, owner));
+                }
+                None if is_same_owner => assignment.mark_imported(),
+                None => *assignment = SlotAssignment::new(owner),
+            }
+        }
+
+        // Update epoch (never move it back)
+        self.epoch.fetch_max(epoch.value(), AtomicOrdering::SeqCst);
+        new_migrations
     }
 }
 
@@ -934,5 +1017,58 @@ mod tests {
         // Mark stable - state change only, no epoch increment
         table.mark_stable(0);
         assert_eq!(table.epoch().value(), 2); // Epoch unchanged
+    }
+
+    #[test]
+    fn test_rebalance_skips_migrating_slots() {
+        let table = SlotTable::new(2, 100);
+        let migrating: Vec<SlotId> = table.slots_for_shard(0).into_iter().take(20).collect();
+        table.reassign_slots(&migrating, 1);
+
+        let plan = table.compute_rebalance_for_new_shard(2);
+
+        assert!(!plan.is_empty());
+        assert!(plan.iter().all(|slot| !migrating.contains(slot)));
+    }
+
+    #[test]
+    fn test_drain_returns_migrating_slots_to_their_source() {
+        let table = SlotTable::new(3, 90);
+        let migrating: Vec<SlotId> = table.slots_for_shard(0).into_iter().take(10).collect();
+        table.reassign_slots(&migrating, 1);
+
+        let plan = table.compute_drain_for_shard_to_targets(1, &[2, 0]);
+
+        for slot in &migrating {
+            assert!(plan[&0].contains(slot), "slot {} still has data on 0", slot);
+        }
+    }
+
+    #[test]
+    fn test_adopt_takes_over_where_the_data_is() {
+        let table = SlotTable::new(2, 4); // Owners: 0, 1, 0, 1
+        table.reassign_slots(&[2], 5);
+        table.mark_imported(2);
+
+        let owners = [(0, 7), (1, 7), (2, 5), (3, 1)];
+        let migrating = [(0, 6), (2, 0), (3, 7)].map(|(slot_id, from)| MigratingSlot {
+            slot_id,
+            from,
+            started_at: 123,
+        });
+        let migrations = table.adopt(Epoch::new(9), &owners, &migrating);
+
+        assert_eq!(table.epoch(), Epoch::new(9));
+        // Slot 0 moved through shard 6, and slot 3 moved away and back
+        assert_eq!(migrations, vec![(0, 6, 7), (3, 7, 1)]);
+        assert_eq!(table.get_slot(0).state.source_shard(), Some(6));
+        assert_eq!(table.get_slot(1), SlotAssignment::new(7));
+        // The other node has not heard yet that this migration is complete
+        assert!(table.get_slot(2).state.is_imported());
+        assert!(table.get_slot(3).state.is_migrating());
+
+        // The migrations are complete
+        table.adopt(Epoch::new(10), &owners, &[]);
+        assert!((0..4).all(|slot| !table.get_slot(slot).state.is_migrating()));
     }
 }

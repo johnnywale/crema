@@ -29,6 +29,73 @@ pub enum CacheCommand {
     /// Note: GET operations don't go through Raft; this variant is only
     /// used when forwarding GET requests across shards.
     Get { key: Vec<u8> },
+
+    /// Insert a key only if it is not in the cache yet (used by slot migration).
+    ///
+    /// Clients write to the new shard while old entries are still being copied
+    /// to it. Deciding this in log order keeps a copied value from overwriting
+    /// a newer write.
+    Import {
+        key: Vec<u8>,
+        value: Vec<u8>,
+        /// Optional absolute expiration time in milliseconds since Unix epoch.
+        expires_at_ms: Option<u64>,
+    },
+
+    /// Undo an `Import`, unless a client has written the key since.
+    ///
+    /// A client can delete a key while the migration is still copying it. The
+    /// copy then arrives after the delete and has to be taken back.
+    RevokeImport { key: Vec<u8> },
+
+    /// Claim an epoch for a change of the slot topology.
+    ///
+    /// Goes through the main Raft group, whose log decides between nodes that
+    /// want to change the topology at the same time.
+    ClaimTopologyEpoch(TopologyClaim),
+
+    /// Record in a shard's log that it has given a slot to another shard.
+    ///
+    /// A node that has not heard of this yet still sends its writes here. After
+    /// this entry they have no effect and the writer is told to look for the new
+    /// owner, so the migration cannot miss them.
+    ReleaseSlot(SlotHandover),
+
+    /// Record in a shard's log that a slot it released belongs to it again.
+    AcquireSlot(SlotHandover),
+
+    /// Delete a key if its slot was released by this topology epoch and has not been
+    /// acquired again.
+    ///
+    /// The slot may come back and take new writes while a node that has not heard of
+    /// that is still cleaning up.
+    DeleteReleased { key: Vec<u8>, epoch: u64 },
+
+    /// Delete all keys of a slot under the same condition (used by slot migration).
+    ///
+    /// Each replica deletes what it has. The replicas evict entries on their own, so
+    /// no single one knows all the keys that the others still have.
+    ClearReleasedSlot(SlotHandover),
+}
+
+/// A change of a slot's owner, as recorded in a shard's log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotHandover {
+    pub slot_id: u16,
+    pub total_slots: u16,
+    /// The topology epoch known to the node that records this.
+    pub epoch: u64,
+}
+
+/// A node's claim to make the topology change with this epoch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopologyClaim {
+    /// The epoch the slot table will have after the change.
+    pub epoch: u64,
+    /// The node that makes the change.
+    pub node_id: NodeId,
+    /// Tells claims of the same node apart.
+    pub nonce: u64,
 }
 
 impl CacheCommand {
@@ -156,6 +223,9 @@ pub struct ProposalResult {
     pub index: u64,
     /// The term when the command was committed.
     pub term: u64,
+    /// Set if the key's slot has moved to another shard, to the topology epoch of
+    /// that move. A Put or Import had no effect then.
+    pub slot_moved: Option<u64>,
 }
 
 #[cfg(test)]

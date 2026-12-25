@@ -24,6 +24,272 @@
             </div>
         </header>
 
+        <!-- Issues of all nodes -->
+        <div class="card section-card" :class="'status-' + clusterStatus">
+            <div class="card-header">
+                <span class="card-title">Issues</span>
+                <div class="shard-header-right">
+                    <template x-for="severity in ['critical', 'degraded', 'warning', 'info']" :key="severity">
+                        <span class="badge" :class="'badge-' + severity" x-show="countIssues(severity) > 0"
+                              x-text="countIssues(severity) + ' ' + severity"></span>
+                    </template>
+                    <span class="badge" :class="'badge-' + clusterStatus" x-text="'Cluster ' + clusterStatus"></span>
+                </div>
+            </div>
+            <div class="empty-note" x-show="issuesLoaded && activeIssues.length === 0">
+                No issues found on <span x-text="nodes.length"></span> node(s).
+            </div>
+            <div class="issue-list">
+                <template x-for="issue in groupIssues(activeIssues)" :key="issue.key">
+                    <div class="issue-item" :class="'issue-' + issue.severity">
+                        <span class="badge" :class="'badge-' + issue.severity" x-text="issue.severity"></span>
+                        <span class="issue-place" x-text="issuePlace(issue)"></span>
+                        <span class="issue-text">
+                            <strong x-text="issue.title"></strong>
+                            <span x-text="issue.detail"></span>
+                        </span>
+                        <span class="issue-time" x-text="issue.cumulative ? 'since start' : 'for ' + formatAge(issue.firstSeen)"></span>
+                    </div>
+                </template>
+            </div>
+            <div x-show="resolvedIssues.length > 0" class="resolved-section">
+                <button class="btn btn-sm btn-secondary" @click="showResolved = !showResolved"
+                        x-text="(showResolved ? 'Hide ' : 'Show ') + resolvedIssues.length + ' resolved since this page was opened'"></button>
+                <div class="issue-list" x-show="showResolved">
+                    <template x-for="issue in resolvedIssues" :key="'resolved-' + issue.key">
+                        <div class="issue-item issue-resolved">
+                            <span class="badge badge-healthy">resolved</span>
+                            <span class="issue-place" x-text="issuePlace(issue)"></span>
+                            <span class="issue-text">
+                                <strong x-text="issue.title"></strong>
+                                <span x-text="issue.detail"></span>
+                            </span>
+                            <span class="issue-time" x-text="formatAge(issue.lastSeen) + ' ago'"></span>
+                        </div>
+                    </template>
+                </div>
+            </div>
+        </div>
+
+        <!-- State of all nodes -->
+        <div class="card section-card">
+            <div class="card-header">
+                <span class="card-title">Nodes</span>
+                <span class="hint">Click a node to see its details below</span>
+            </div>
+            <div class="table-scroll">
+                <table class="detail-table">
+                    <thead>
+                        <tr>
+                            <th>Node</th><th>Status</th><th>Role</th><th>Term</th>
+                            <th>Commit / applied</th><th>Shards led</th><th>Entries</th><th>Size</th>
+                            <th>Connections</th><th>Messages failed</th><th>Pending</th><th>Slot epoch</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <template x-for="node in nodes" :key="'n-' + node.url">
+                            <tr class="clickable" :class="{ 'row-selected': node.node_id === selectedNodeId, 'row-stale': node.error }"
+                                @click="if (node.data) selectedNodeId = node.node_id">
+                                <td x-text="nodeName(node.node_id) + (node.url === '' ? ' (this)' : '')"></td>
+                                <td><span class="badge" :class="'badge-' + nodeStatus(node)" x-text="node.error ? 'no answer' : nodeStatus(node)"></span></td>
+                                <td x-text="node.data ? (node.data.node.is_leader ? 'Leader' : 'Follower of ' + nodeName(node.data.node.leader_id)) : '-'"></td>
+                                <td x-text="node.data?.node.term ?? '-'"></td>
+                                <td x-text="node.data ? node.data.node.commit_index + ' / ' + node.data.node.applied_index : '-'"></td>
+                                <td x-text="node.data ? node.data.node.leader_shards + ' of ' + liveShards(node.data).length : '-'"></td>
+                                <td x-text="node.data?.node.entry_count ?? '-'"></td>
+                                <td x-text="node.data ? formatBytes(node.data.node.size_bytes) : '-'"></td>
+                                <td x-text="node.data?.node.transport.active_connections ?? '-'"></td>
+                                <td x-text="node.data ? node.data.node.transport.messages_failed + ' of ' + formatNumber(node.data.node.transport.messages_sent + node.data.node.transport.messages_failed) : '-'"></td>
+                                <td x-text="node.data ? node.data.node.pending_proposals + node.data.node.pending_forwards : '-'"></td>
+                                <td x-text="node.data?.node.slot_epoch ?? '-'"></td>
+                            </tr>
+                        </template>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <!-- Details of the selected node -->
+        <template x-if="selectedNode">
+            <div>
+                <div class="card section-card" x-show="selectedNode.shards.length > 0">
+                    <div class="card-header">
+                        <span class="card-title">Shards on node <span x-text="selectedNode.node_id"></span></span>
+                    </div>
+                    <div class="table-scroll">
+                        <table class="detail-table">
+                            <thead>
+                                <tr>
+                                    <th>Shard</th><th>State</th><th>Leader</th><th>Term</th>
+                                    <th>Commit / applied</th><th>Voters</th><th>Replication</th>
+                                    <th>Entries</th><th>Size</th><th>Slots</th><th>In / out</th><th>Pending</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <template x-for="shard in liveShards(selectedNode)" :key="'d-' + shard.shard_id">
+                                    <tr>
+                                        <td x-text="'S' + shard.shard_id"></td>
+                                        <td>
+                                            <span :class="shard.state === 'active' ? 'text-ok' : 'text-warn'" x-text="shard.state"></span>
+                                            <span class="text-warn" x-show="shard.slot_state && shard.slot_state !== 'active'" x-text="shard.slot_state"></span>
+                                            <span class="text-bad" x-show="shard.fenced">fenced</span>
+                                        </td>
+                                        <td :class="shard.leader_id === null ? 'text-bad' : ''"
+                                            x-text="nodeName(shard.leader_id) + (shard.is_leader ? ' (local)' : '')"></td>
+                                        <td x-text="shard.term"></td>
+                                        <td x-text="shard.commit_index + ' / ' + (shard.applied_index ?? '-')"></td>
+                                        <td x-text="shard.voters.map(nodeName).join(' ') || '-'"></td>
+                                        <td x-text="formatReplicas(shard)"></td>
+                                        <td x-text="shard.entry_count"></td>
+                                        <td x-text="formatBytes(shard.size_bytes)"></td>
+                                        <td x-text="shard.slot_count"></td>
+                                        <td x-text="shard.incoming_slots + ' / ' + shard.outgoing_slots"></td>
+                                        <td x-text="shard.pending_proposals"></td>
+                                    </tr>
+                                </template>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <div class="hint section-card" x-show="removedShards(selectedNode).length > 0"
+                     x-text="formatRemoved(selectedNode)"></div>
+
+                <div class="dashboard-grid detail-grid">
+                    <div class="card">
+                        <div class="card-header">
+                            <span class="card-title">Node <span x-text="selectedNode.node_id"></span> connections</span>
+                        </div>
+                        <div class="table-scroll">
+                            <table class="detail-table">
+                                <thead><tr><th>Peer</th><th>Address</th><th>Discovery</th><th>Role</th><th>Log position</th></tr></thead>
+                                <tbody>
+                                    <template x-for="peer in selectedNode.peers" :key="'p-' + peer.node_id">
+                                        <tr>
+                                            <td x-text="nodeName(peer.node_id)"></td>
+                                            <td x-text="peer.addr ?? 'unknown'"></td>
+                                            <td>
+                                                <span x-show="selectedNode.node.discovery_enabled" :class="peer.healthy ? 'text-ok' : 'text-bad'"
+                                                      x-text="peer.healthy ? 'alive' : (peer.discovered ? 'dead' : 'not found')"></span>
+                                                <span x-show="!selectedNode.node.discovery_enabled">off</span>
+                                                <span class="text-warn" x-show="peer.backpressure">overloaded</span>
+                                            </td>
+                                            <td x-text="peer.is_voter ? 'voter' : 'not a voter'"></td>
+                                            <td x-text="peer.matched_index ?? '-'"></td>
+                                        </tr>
+                                    </template>
+                                </tbody>
+                            </table>
+                        </div>
+                        <dl class="fact-list">
+                            <dt>Messages sent</dt><dd x-text="formatNumber(selectedNode.node.transport.messages_sent)"></dd>
+                            <dt>Messages failed</dt><dd x-text="selectedNode.node.transport.messages_failed"></dd>
+                            <dt>Dropped, queue full</dt><dd x-text="selectedNode.node.transport.messages_dropped_queue_full"></dd>
+                            <dt>Connections opened / failed</dt><dd x-text="selectedNode.node.transport.connections_created + ' / ' + selectedNode.node.transport.connections_failed"></dd>
+                            <dt>Retries / reconnects</dt><dd x-text="selectedNode.node.transport.connection_retries + ' / ' + selectedNode.node.transport.reconnect_attempts"></dd>
+                            <dt>Average send time</dt><dd x-text="formatLatency(selectedNode.node.transport.average_send_latency_us / 1000)"></dd>
+                        </dl>
+                    </div>
+
+                    <div class="card">
+                        <div class="card-header">
+                            <span class="card-title">Node <span x-text="selectedNode.node_id"></span> state</span>
+                        </div>
+                        <dl class="fact-list">
+                            <dt>Ready</dt><dd :class="selectedNode.node.ready ? 'text-ok' : 'text-bad'" x-text="selectedNode.node.ready ? 'yes' : 'no'"></dd>
+                            <dt>Accepts writes</dt><dd :class="selectedNode.node.accepting_proposals && !selectedNode.node.fenced ? 'text-ok' : 'text-bad'"
+                                x-text="selectedNode.node.fenced ? 'no, fenced' : (selectedNode.node.accepting_proposals ? 'yes' : 'no')"></dd>
+                            <dt>Coordinator</dt><dd x-text="selectedNode.node.coordinator_state ?? 'off'"></dd>
+                            <dt>Raft per shard</dt><dd x-text="selectedNode.node.per_shard_raft_enabled ? 'on' : 'off'"></dd>
+                            <dt>Slot routing</dt><dd x-text="selectedNode.node.slot_routing_enabled ? 'on, ' + selectedNode.node.total_slots + ' slots' : 'off'"></dd>
+                            <dt>Voters / learners</dt><dd x-text="selectedNode.node.voters.map(nodeName).join(' ') + ' / ' + (selectedNode.node.learners.map(nodeName).join(' ') || 'none')"></dd>
+                            <dt>Pending proposals / forwards</dt><dd x-text="selectedNode.node.pending_proposals + ' / ' + selectedNode.node.pending_forwards"></dd>
+                            <dt>Failed writes</dt><dd x-text="selectedNode.node.put_failures"></dd>
+                            <dt>Failed forwards / timeouts</dt><dd x-text="selectedNode.node.forward_failures + ' / ' + selectedNode.node.forward_timeouts"></dd>
+                        </dl>
+                    </div>
+                </div>
+
+                <div class="card section-card" x-show="selectedNode.node.slot_routing_enabled">
+                    <div class="card-header">
+                        <span class="card-title">Slot migrations on node <span x-text="selectedNode.node_id"></span></span>
+                        <div class="shard-header-right">
+                            <template x-for="[phase, count] in Object.entries(selectedNode.migrations.by_phase)" :key="'phase-' + phase">
+                                <span class="badge badge-follower" x-text="phase + ': ' + count"></span>
+                            </template>
+                        </div>
+                    </div>
+                    <div class="empty-note" x-show="selectedNode.migrations.unfinished_total === 0">No migration in progress.</div>
+                    <div x-show="selectedNode.migrations.unfinished_total > 0">
+                        <div class="hint" x-text="selectedNode.migrations.unfinished.length + ' of ' + selectedNode.migrations.unfinished_total + ' unfinished'"></div>
+                        <div class="table-scroll limited-height">
+                            <table class="detail-table">
+                                <thead><tr><th>Slot</th><th>From / to</th><th>Phase</th><th>Keys</th><th>Age</th><th>Last progress</th><th>Problem</th></tr></thead>
+                                <tbody>
+                                    <template x-for="m in selectedNode.migrations.unfinished" :key="'m-' + m.slot_id">
+                                        <tr>
+                                            <td x-text="m.slot_id"></td>
+                                            <td x-text="'S' + m.from_shard + ' → S' + m.to_shard"></td>
+                                            <td x-text="m.phase"></td>
+                                            <td x-text="m.keys_migrated"></td>
+                                            <td x-text="formatAge(m.created_at_ms)"></td>
+                                            <td x-text="formatAge(m.last_progress_at_ms) + ' ago'"></td>
+                                            <td class="text-bad wrap" x-text="m.error ? m.error + ' (retries: ' + m.retry_count + ')' : (m.stalled ? 'stuck' : '')"></td>
+                                        </tr>
+                                    </template>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                    <div x-show="selectedNode.migrations.events.length > 0" style="margin-top: 1rem;">
+                        <div class="hint">Latest events</div>
+                        <div class="table-scroll limited-height">
+                            <table class="detail-table">
+                                <thead><tr><th>Time</th><th>Slot</th><th>From / to</th><th>Event</th><th>Phase took</th><th>Details</th></tr></thead>
+                                <tbody>
+                                    <template x-for="(e, idx) in selectedNode.migrations.events" :key="'e-' + idx">
+                                        <tr>
+                                            <td x-text="formatTimestamp(e.timestamp_ms)"></td>
+                                            <td x-text="e.slot_id"></td>
+                                            <td x-text="'S' + e.from_shard + ' → S' + e.to_shard"></td>
+                                            <td :class="e.event === 'Failed' ? 'text-bad' : ''" x-text="e.event"></td>
+                                            <td x-text="e.phase_duration_ms === null ? '-' : e.phase_duration_ms + 'ms'"></td>
+                                            <td class="wrap" x-text="e.detail"></td>
+                                        </tr>
+                                    </template>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </template>
+
+        <!-- Log messages -->
+        <div class="card section-card">
+            <div class="card-header">
+                <span class="card-title">Warnings and errors in the log</span>
+                <span class="hint" x-show="logs.enabled" x-text="logs.total + ' since the start of the process'"></span>
+            </div>
+            <div class="empty-note" x-show="!logs.enabled">Log messages are not collected. See DashboardConfig::with_event_log.</div>
+            <div class="empty-note" x-show="logs.enabled && logs.entries.length === 0">Nothing logged.</div>
+            <div class="table-scroll limited-height" x-show="logs.entries.length > 0">
+                <table class="detail-table">
+                    <thead><tr><th>Time</th><th>Level</th><th>Message</th><th>Module</th></tr></thead>
+                    <tbody>
+                        <template x-for="entry in logs.entries" :key="'log-' + entry.seq">
+                            <tr>
+                                <td x-text="formatTimestamp(entry.timestamp_ms)"></td>
+                                <td :class="entry.level === 'ERROR' ? 'text-bad' : 'text-warn'" x-text="entry.level"></td>
+                                <td class="wrap" x-text="entry.message"></td>
+                                <td x-text="entry.target"></td>
+                            </tr>
+                        </template>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
         <!-- Stats Grid -->
         <div class="dashboard-grid">
             <!-- Cluster Status -->
@@ -146,6 +412,10 @@
                     <span class="stat-value success" x-text="completedMigrations"></span>
                 </div>
                 <div class="stat-item">
+                    <span class="stat-label">Failed</span>
+                    <span class="stat-value" :class="failedMigrations > 0 ? 'error' : ''" x-text="failedMigrations"></span>
+                </div>
+                <div class="stat-item">
                     <span class="stat-label">Keys Migrated</span>
                     <span class="stat-value" x-text="formatNumber(totalKeysMigrated)"></span>
                 </div>
@@ -180,7 +450,7 @@
                         </div>
                         <div class="shard-entries" x-text="formatNumber(shard.entry_count)"></div>
                         <div class="slot-bar">
-                            <div class="slot-bar-fill" :style="'width:' + (shard.slot_count / 10.24) + '%'"></div>
+                            <div class="slot-bar-fill" :style="'width:' + (shard.slot_count * 100 / totalSlots) + '%'"></div>
                         </div>
                     </div>
                 </template>
@@ -216,7 +486,7 @@
                         </div>
                         <div class="cluster-node-error" x-show="node.error" x-text="node.error"></div>
                         <div class="cluster-node-shards" x-show="node.shards.length > 0">
-                            <template x-for="shard in node.shards" :key="'node-' + node.node_id + '-shard-' + shard.shard_id">
+                            <template x-for="shard in comparedShards(node)" :key="'node-' + node.node_id + '-shard-' + shard.shard_id">
                                 <div class="mini-shard" :class="getShardComparisonClass(shard, node.node_id)">
                                     <span class="mini-shard-id" x-text="'S' + shard.shard_id"></span>
                                     <span class="mini-shard-leader" x-text="shard.leader_id !== null ? 'L:' + shard.leader_id : 'N/A'"></span>

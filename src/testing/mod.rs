@@ -89,6 +89,7 @@ mod raft;
 mod rebalance_e2e_tests;
 #[cfg(feature = "memberlist")]
 mod recovery_e2e_tests;
+mod replica_tests;
 mod single_node_migration_e2e;
 mod slot_integration_tests;
 mod utils;
@@ -102,23 +103,77 @@ use crate::types::NodeId;
 use once_cell::sync::Lazy;
 use std::collections::{HashMap, HashSet};
 use std::net::{SocketAddr, TcpListener, UdpSocket};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub struct PortAllocator {
-    /// Next port to try (starts at a high range to avoid conflicts)
-    next_port: AtomicU16,
+    /// Blocks of ports claimed by this process. The last one is being handed out;
+    /// the others stay claimed because their ports may still be in use.
+    blocks: Mutex<Vec<PortBlock>>,
     /// Ports currently allocated (prevents reuse during test run)
     allocated: Mutex<HashSet<u16>>,
 }
+
+/// A range of ports reserved for this process.
+struct PortBlock {
+    /// Bound to the block's first port for as long as the process lives, so
+    /// that other test processes skip the block.
+    _claim: TcpListener,
+    /// Next port to try.
+    next_port: u16,
+    /// End of the block (exclusive).
+    end: u16,
+}
+
+impl PortBlock {
+    const FIRST_PORT: u16 = 17000;
+    const SIZE: u16 = 100;
+    /// Stays below the ports Linux picks for outgoing connections (from 32768).
+    const COUNT: u16 = 157;
+
+    /// Claim a block no other test process is using.
+    fn claim() -> Self {
+        // Start at a different block in each process to keep the search short
+        let first = (std::process::id() % u32::from(Self::COUNT)) as u16;
+        (0..Self::COUNT)
+            .find_map(|i| {
+                let start = Self::FIRST_PORT + (first + i) % Self::COUNT * Self::SIZE;
+                let claim = TcpListener::bind(("127.0.0.1", start)).ok()?;
+                Some(Self {
+                    _claim: claim,
+                    next_port: start + 1,
+                    end: start + Self::SIZE,
+                })
+            })
+            .expect("a free block of test ports")
+    }
+}
+
+impl Default for PortAllocator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl PortAllocator {
-    /// Create a new port allocator starting at the given port.
-    pub fn new(start_port: u16) -> Self {
+    /// Create a new port allocator.
+    pub fn new() -> Self {
         Self {
-            next_port: AtomicU16::new(start_port),
+            blocks: Mutex::new(Vec::new()),
             allocated: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// The next port of this process's block, moving to a new block when needed.
+    fn next_port(&self) -> u16 {
+        let mut blocks = self.blocks.lock().unwrap();
+        if blocks.last().map_or(true, |b| b.next_port >= b.end) {
+            blocks.push(PortBlock::claim());
+        }
+        let block = blocks.last_mut().expect("block was just claimed");
+        block.next_port += 1;
+        block.next_port - 1
     }
 
     /// Allocate a single available port.
@@ -139,7 +194,7 @@ impl PortAllocator {
         let mut allocated = self.allocated.lock().unwrap();
 
         while ports.len() < count {
-            let port = self.next_port.fetch_add(1, Ordering::SeqCst);
+            let port = self.next_port();
 
             // Skip if already allocated
             if allocated.contains(&port) {
@@ -212,15 +267,9 @@ impl PortAllocator {
     }
 }
 
-pub static PORT_ALLOCATOR: Lazy<PortAllocator> = Lazy::new(|| {
-    // Offset the starting port by the process ID to avoid cross-process collisions.
-    // nextest runs each test in a separate process, so each gets its own PORT_ALLOCATOR.
-    // Without this offset, two tests starting simultaneously would both try port 17000.
-    let pid = std::process::id();
-    let offset = (pid % 10000) as u16; // Spread across a 10k port range
-    let start = 17000 + offset;
-    PortAllocator::new(start)
-});
+/// nextest runs each test in its own process, so processes must not hand out the
+/// same port. Each one claims its own block of ports.
+pub static PORT_ALLOCATOR: Lazy<PortAllocator> = Lazy::new(PortAllocator::new);
 
 /// Convenience function to allocate a single available port.
 pub fn allocate_port() -> u16 {
@@ -313,6 +362,23 @@ where
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+/// Wait until every shard on every node knows its Raft leader.
+///
+/// Returns at once for nodes without per-shard Raft.
+pub async fn wait_for_shard_leaders(caches: &[Arc<crate::cache::DistributedCache>]) {
+    eventually(Duration::from_secs(30), || async {
+        caches
+            .iter()
+            .filter_map(|cache| cache.multiraft_coordinator()?.shard_raft_manager())
+            .all(|manager| {
+                let shards = manager.all_shards();
+                !shards.is_empty() && shards.iter().all(|shard| shard.leader_id().is_some())
+            })
+    })
+    .await
+    .expect("Every shard should elect a leader");
 }
 
 /// Async helper with custom error message.
@@ -643,7 +709,7 @@ impl MigrationTestHarness {
         self.caches[0].setup_shard_message_handler();
 
         // Wait for single-node shard leader elections
-        tokio::time::sleep(Duration::from_secs(4)).await;
+        wait_for_shard_leaders(&self.caches).await;
     }
 
     /// Initialize coordinator + enable slot routing in one call.
@@ -1858,7 +1924,8 @@ impl MigrationAssertions {
             "Assertion 11 failed: Event log should contain Registered events. Got 0."
         );
 
-        // 12. Events contain Completed for each completed migration
+        // 12. Events contain a completion. Only the target shard's leader drives a
+        // migration, so a node other than that sees it as SyncCompleted.
         let completed_count = self
             .events
             .iter()
@@ -1866,12 +1933,13 @@ impl MigrationAssertions {
                 matches!(
                     e.event_type,
                     crate::multiraft::MigrationEventType::Completed
+                        | crate::multiraft::MigrationEventType::SyncCompleted
                 )
             })
             .count();
         assert!(
             completed_count > 0,
-            "Assertion 12 failed: Event log should contain Completed events. Got 0."
+            "Assertion 12 failed: Event log should contain Completed or SyncCompleted events. Got 0."
         );
 
         // 13. No Failed events without matching Retried (or 0 failed)

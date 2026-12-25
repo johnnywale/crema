@@ -206,6 +206,22 @@ impl ClusterMembership {
         }
     }
 
+    /// Handle a node that discovery has already confirmed as failed.
+    pub fn handle_node_failed(&self, node_id: NodeId) {
+        {
+            let mut discovered = self.discovered.write();
+            match discovered.get_mut(&node_id) {
+                Some(state) if state.is_healthy => {
+                    state.mark_failed();
+                    state.is_healthy = false;
+                }
+                _ => return,
+            }
+        }
+        warn!(node_id, "Node confirmed failed");
+        self.notify(MemberEvent::NodeFailed { node_id });
+    }
+
     /// Handle a node leaving gracefully.
     pub fn handle_node_leave(&self, node_id: NodeId) {
         let mut discovered = self.discovered.write();
@@ -323,6 +339,11 @@ impl ClusterMembership {
         warn!(node_id, "Removed node from Raft quorum");
 
         Ok(())
+    }
+
+    /// Replace the Raft voting members with the voters Raft reports.
+    pub fn set_raft_peers(&self, peers: Vec<NodeId>) {
+        *self.raft_peers.write() = peers.into_iter().collect();
     }
 
     /// Get all Raft voting members.

@@ -31,8 +31,13 @@
 //! - `GET /api/cluster/status` - Get cluster status
 //! - `GET /api/cluster/nodes` - List discovered nodes
 //!
+//! ## Diagnostics
+//! - `GET /api/diagnostics` - Detailed state of the node, and the problems found
+//! - `GET /api/logs` - Recent warnings and errors (see `EventLog`)
+//!
 //! ## Metrics
 //! - `GET /api/metrics` - Get metrics as JSON
+//! - `GET /api/metrics/comprehensive` - Get all metrics by category
 //! - `GET /api/metrics/prometheus` - Get metrics in Prometheus format
 //!
 //! ## Multi-Raft
@@ -45,6 +50,7 @@
 //! - `GET /api/events` - Server-Sent Events stream
 
 mod config;
+mod event_log;
 mod handlers;
 mod routes;
 mod server;
@@ -53,5 +59,6 @@ mod static_files;
 mod types;
 
 pub use config::DashboardConfig;
+pub use event_log::{EventLog, LogEntry};
 pub use server::DashboardServer;
 pub use types::*;

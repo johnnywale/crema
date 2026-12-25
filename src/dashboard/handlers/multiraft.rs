@@ -503,7 +503,7 @@ fn find_shard_differences(nodes: &[NodeShardInfo]) -> Vec<ShardDifference> {
     let mut differences = Vec::new();
 
     // Get all shard IDs from all nodes
-    let mut all_shard_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut all_shard_ids = std::collections::BTreeSet::new();
     for node in nodes {
         for shard in &node.shards {
             all_shard_ids.insert(shard.shard_id);

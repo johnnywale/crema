@@ -2,7 +2,8 @@
 
 use crate::error::{NetworkError, Result};
 use crate::metrics::facade::{counter_add, counter_inc, gauge_dec, gauge_inc};
-use crate::network::rpc::{decode_message, Message, PongResponse};
+use crate::network::framing;
+use crate::network::rpc::{decode_message, frame_message, Message, PongResponse};
 use crate::types::NodeId;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,6 +14,15 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
+
+/// Maximum size of a frame to prevent memory exhaustion attacks.
+/// 16MB is large enough for batch operations but limits DoS impact.
+/// Larger messages are sent in several frames, see `framing`.
+/// For production, consider per-connection rate limiting.
+pub(crate) const MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
+
+/// How long to wait after a failed accept.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 /// Handler for incoming messages.
 pub trait MessageHandler: Send + Sync + 'static {
@@ -64,12 +74,21 @@ impl NetworkServer {
         (server, shutdown_tx)
     }
 
-    /// Run the server.
-    pub async fn run(mut self) -> Result<()> {
-        let listener = TcpListener::bind(self.bind_addr)
+    /// Bind to the configured address.
+    pub async fn bind(&self) -> Result<TcpListener> {
+        Ok(TcpListener::bind(self.bind_addr)
             .await
-            .map_err(NetworkError::Io)?;
+            .map_err(NetworkError::Io)?)
+    }
 
+    /// Bind to the configured address and run the server.
+    pub async fn run(self) -> Result<()> {
+        let listener = self.bind().await?;
+        self.serve(listener).await
+    }
+
+    /// Run the server on a listener from `bind`.
+    pub async fn serve(mut self, listener: TcpListener) -> Result<()> {
         info!(addr = %self.bind_addr, "Network server listening");
 
         loop {
@@ -110,11 +129,17 @@ impl NetworkServer {
                         }
                         Err(e) => {
                             error!(error = %e, "Failed to accept connection");
+                            // Out of file descriptors, for example, which does not
+                            // change at once
+                            tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
                             counter_inc!("crema_network_connection_errors_total", "node_id" => self.node_id.to_string(), "error_type" => "accept_failed");
                         }
                     }
                 }
                 _ = self.shutdown_rx.recv() => {
+                    // Release the port right away
+                    drop(listener);
+
                     info!("Network server shutting down, cancelling {} active connections",
                           self.active_connections.load(Ordering::SeqCst));
 
@@ -183,34 +208,19 @@ impl NetworkServer {
                 return Ok(());
             }
 
-            let len = u32::from_be_bytes(len_buf) as usize;
-            // Maximum message size to prevent memory exhaustion attacks.
-            // 16MB is large enough for batch operations but limits DoS impact.
-            // For production, consider per-connection rate limiting.
-            const MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
-            if len > MAX_MESSAGE_SIZE {
-                tracing::warn!(
-                    message_len = len,
-                    max_size = MAX_MESSAGE_SIZE,
-                    "Rejecting oversized message"
-                );
-                counter_inc!("crema_network_protocol_errors_total", "node_id" => node_id.to_string(), "error_type" => "message_too_large");
-                return Err(NetworkError::ReceiveFailed(format!(
-                    "message too large: {} bytes (max {})",
-                    len, MAX_MESSAGE_SIZE
-                ))
-                .into());
-            }
-
             // Read message data
-            let mut data = vec![0u8; len];
-            stream
-                .read_exact(&mut data)
-                .await
-                .map_err(NetworkError::Io)?;
+            let data = match framing::read_message_after(len_buf, &mut stream).await {
+                Ok(data) => data,
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    warn!(node_id, error = %e, "Rejecting oversized message");
+                    counter_inc!("crema_network_protocol_errors_total", "node_id" => node_id.to_string(), "error_type" => "message_too_large");
+                    return Err(NetworkError::ReceiveFailed(e.to_string()).into());
+                }
+                Err(e) => return Err(NetworkError::Io(e).into()),
+            };
 
             // Record bytes received (length prefix + message body)
-            counter_add!("crema_network_bytes_received_total", (4 + len) as u64, "node_id" => node_id.to_string());
+            counter_add!("crema_network_bytes_received_total", framing::framed_len(data.len()) as u64, "node_id" => node_id.to_string());
 
             // Check cancellation before handling message
             if cancel_token.is_cancelled() {
@@ -234,21 +244,14 @@ impl NetworkServer {
             // Handle message and get optional response
             if let Some(response) = handler.handle(msg) {
                 // Send response
-                let response_data = crate::network::rpc::encode_message(&response)?;
-                let response_len = response_data.len() as u32;
-
-                stream
-                    .write_all(&response_len.to_be_bytes())
-                    .await
-                    .map_err(NetworkError::Io)?;
-
+                let response_data = frame_message(&response)?;
                 stream
                     .write_all(&response_data)
                     .await
                     .map_err(NetworkError::Io)?;
 
                 // Record bytes sent (length prefix + response body)
-                counter_add!("crema_network_bytes_sent_total", (4 + response_data.len()) as u64, "node_id" => node_id.to_string());
+                counter_add!("crema_network_bytes_sent_total", response_data.len() as u64, "node_id" => node_id.to_string());
             }
         }
     }

@@ -7,20 +7,23 @@
 //! - Coordinating leader elections across shards
 
 use super::memberlist_integration::{ShardLeaderBroadcaster, ShardLeaderTracker};
-use super::migration::{InMemoryMigrationStore, MigrationConfig, ShardMigrationCoordinator};
+use super::migration::{
+    InMemoryMigrationStore, MigrationConfig, ShardMigrationCoordinator, TransferEntry,
+};
 use super::migration_orchestrator::{
     DataTransporter, MigrationOrchestrator, MigrationRaftProposer,
 };
 use super::migration_routing::{
     MigrationRoutingStrategy, RoutingDecision as MigrationRoutingDecision,
 };
+use super::migration_transport::{RpcMigrationRaftProposer, ShardAccessor, MAX_BATCH_BYTES};
 use super::raft_migration::{
-    RaftMembershipChange, RaftMigrationConfig, RaftMigrationCoordinator, RaftMigrationStats,
-    RaftShardMigration, ShardRaftController,
+    RaftChangeType, RaftMembershipChange, RaftMigrationConfig, RaftMigrationCoordinator,
+    RaftMigrationStats, RaftShardMigration, ShardRaftController,
 };
 use super::router::{RouterConfig, ShardRouter};
 use super::shard::{Shard, ShardConfig, ShardId, ShardInfo, ShardState};
-use super::shard_forwarder::{ShardForwarder, ShardForwardingConfig};
+use super::shard_forwarder::{ForwardResult, ShardForwarder, ShardForwardingConfig};
 use super::shard_placement::{PlacementConfig, ShardMovement, ShardPlacement};
 use super::shard_raft_manager::{ShardRaftManager, ShardRaftManagerBuilder, ShardRaftManagerStats};
 use super::shard_recovery::{RecoveryStats, ShardRecoveryCoordinator};
@@ -28,27 +31,36 @@ use super::shard_registry::{ShardLifecycleState, ShardRegistry};
 use super::shard_storage::{PersistedShardMetadata, ShardStorageConfig, ShardStorageManager};
 use super::shard_transport::ShardTransportMultiplexer;
 use super::slot_control_plane::SlotControlPlane;
-use super::slot_migration::{self, ShardMigrationDataAccessor, SlotMigrator};
-use super::slot_table::{Epoch, SlotId, SlotTable};
-use crate::consensus::transport::RaftTransport;
-use crate::error::{Error, Result};
+use super::slot_migration::{ShardMigrationDataAccessor, SlotMigrator};
+use super::slot_table::{Epoch, SlotId, SlotState, SlotTable};
+use crate::cache::storage::StoredRead;
+use crate::config::{ShardRaftConfig, ShardReadMode};
+use crate::consensus::transport::{RaftMessageSender, RaftTransport};
+use crate::consensus::RaftNode;
+use crate::error::{Error, RaftError, Result};
 use crate::metrics::CacheMetrics;
 use crate::network::router::NodeMessageRouter;
 use crate::network::rpc::{
-    GetTopologyRequest, Message, ShardCreationAck, ShardCreationBroadcast, SlotScanRequest,
-    SlotScanResponse, TopologyResponse,
+    first_request_id, GetTopologyRequest, Message, MigratingSlot, MigrationApplyResponse,
+    MigrationEntry, MigrationFetchResponse, MigrationProposalForwardResponse,
+    MigrationShardStatsResponse, ShardCreationAck, ShardCreationBroadcast, SlotScanRequest,
+    TopologyResponse,
 };
-use crate::types::CacheCommand;
-use crate::types::NodeId;
+use crate::types::{CacheCommand, NodeId, SlotHandover};
 use bytes::Bytes;
+use futures::stream::{FuturesUnordered, StreamExt};
 use parking_lot::RwLock;
+use raft::prelude::ConfChangeType;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+/// How often a node checks if it has missed a topology change.
+const TOPOLOGY_SYNC_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Configuration for the Multi-Raft coordinator.
 #[derive(Debug, Clone)]
@@ -64,6 +76,15 @@ pub struct MultiRaftConfig {
 
     /// Default TTL for entries.
     pub default_ttl: Option<Duration>,
+
+    /// Default time-to-idle for entries.
+    pub default_tti: Option<Duration>,
+
+    /// Raft configuration for per-shard Raft groups.
+    pub shard_raft_config: ShardRaftConfig,
+
+    /// How long to batch shard leader updates before broadcasting them.
+    pub leader_broadcast_debounce: Duration,
 
     /// Whether to auto-initialize shards on startup.
     pub auto_init_shards: bool,
@@ -83,6 +104,9 @@ impl Default for MultiRaftConfig {
             replica_factor: 3,
             shard_capacity: 100_000,
             default_ttl: None,
+            default_tti: None,
+            shard_raft_config: ShardRaftConfig::default(),
+            leader_broadcast_debounce: Duration::from_millis(100),
             auto_init_shards: true,
             tick_interval: Duration::from_millis(100),
             total_slots: super::slot_table::TOTAL_SLOTS,
@@ -238,6 +262,52 @@ impl std::fmt::Display for Redirect {
     }
 }
 
+/// Error for a topology change that cannot be applied yet.
+const MISSED_CHANGE: &str = "missed an earlier topology change and could not catch up";
+
+/// How long an operation looks for the new owner of a slot that has moved.
+const SLOT_MOVED_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long to wait for data on its way to a shard that is to be removed.
+const INCOMING_DATA_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Orders the topology changes of all nodes.
+#[async_trait::async_trait]
+pub trait TopologyEpochs: Send + Sync {
+    /// Claim the epoch for the next change, which no other node will use.
+    ///
+    /// Returns after the change before it has reached this node.
+    async fn claim_next(&self, coordinator: &MultiRaftCoordinator) -> Result<u64>;
+}
+
+/// Hold back the steps of slot migrations, see `SlotMigrator::pause_steps`.
+async fn pause_steps(
+    migrator: &Option<Arc<SlotMigrator>>,
+) -> Option<tokio::sync::RwLockWriteGuard<'_, ()>> {
+    match migrator {
+        Some(migrator) => Some(migrator.pause_steps().await),
+        None => None,
+    }
+}
+
+/// A new shard that no slot points to yet. Dropping this removes it again.
+///
+/// Ordering a topology change with other nodes can take long and fail, and the
+/// caller may stop waiting for it.
+struct UnusedShard<'a> {
+    coordinator: &'a MultiRaftCoordinator,
+    /// None once slots point to the shard.
+    shard_id: Option<ShardId>,
+}
+
+impl Drop for UnusedShard<'_> {
+    fn drop(&mut self) {
+        if let Some(shard_id) = self.shard_id {
+            self.coordinator.discard_unused_shard(shard_id);
+        }
+    }
+}
+
 /// Multi-Raft coordinator for horizontal scaling.
 #[derive(Debug)]
 pub struct MultiRaftCoordinator {
@@ -286,11 +356,14 @@ pub struct MultiRaftCoordinator {
     /// Migration orchestrator for end-to-end migration management (optional).
     migration_orchestrator: RwLock<Option<Arc<MigrationOrchestrator>>>,
 
+    /// Proposer that answers migration proposals forwarded by other nodes.
+    rpc_migration_proposer: RwLock<Option<Arc<RpcMigrationRaftProposer>>>,
+
     /// Raft-native migration coordinator for shard-level rebalancing.
     raft_migration_coordinator: RwLock<Option<Arc<RaftMigrationCoordinator>>>,
 
     /// Node addresses for migration (node_id -> address).
-    node_addresses: RwLock<HashMap<NodeId, SocketAddr>>,
+    node_addresses: Arc<RwLock<HashMap<NodeId, SocketAddr>>>,
 
     /// Storage manager for per-shard persistence (optional).
     storage_manager: RwLock<Option<Arc<ShardStorageManager>>>,
@@ -331,10 +404,16 @@ pub struct MultiRaftCoordinator {
     /// Request ID counter for RPC messages.
     next_request_id: AtomicU64,
 
-    /// Pending slot scan requests awaiting responses.
-    pending_slot_scans: Arc<
-        parking_lot::RwLock<HashMap<u64, tokio::sync::oneshot::Sender<Result<SlotScanResponse>>>>,
-    >,
+    /// Shard creation broadcasts waiting for a peer's ack, by request ID.
+    pending_creation_acks:
+        parking_lot::Mutex<HashMap<u64, tokio::sync::oneshot::Sender<ShardCreationAck>>>,
+
+    /// Held while a topology change from another node is applied, so that these
+    /// changes do not overtake each other.
+    topology_lock: tokio::sync::Mutex<()>,
+
+    /// Whether `run_topology_sync` has been started.
+    topology_sync_started: AtomicBool,
 }
 
 impl MultiRaftCoordinator {
@@ -353,7 +432,7 @@ impl MultiRaftCoordinator {
         let router_config = RouterConfig::new(config.num_shards);
         let router = Arc::new(ShardRouter::new(router_config));
         let leader_tracker = Arc::new(ShardLeaderTracker::new(node_id));
-        let leader_broadcaster = ShardLeaderBroadcaster::new(config.tick_interval);
+        let leader_broadcaster = ShardLeaderBroadcaster::new(config.leader_broadcast_debounce);
 
         // Create shard registry for stable shard metadata
         let shard_registry = Arc::new(ShardRegistry::new(config.num_shards));
@@ -385,8 +464,9 @@ impl MultiRaftCoordinator {
             shard_placement,
             migration_coordinator: RwLock::new(None),
             migration_orchestrator: RwLock::new(None),
+            rpc_migration_proposer: RwLock::new(None),
             raft_migration_coordinator: RwLock::new(None),
-            node_addresses: RwLock::new(HashMap::new()),
+            node_addresses: Arc::new(RwLock::new(HashMap::new())),
             storage_manager: RwLock::new(None),
             last_recovery_stats: RwLock::new(None),
             shard_forwarder,
@@ -398,8 +478,10 @@ impl MultiRaftCoordinator {
             slot_table: RwLock::new(None),
             slot_control_plane: RwLock::new(None),
             slot_migrator: RwLock::new(None),
-            next_request_id: AtomicU64::new(1),
-            pending_slot_scans: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            next_request_id: AtomicU64::new(first_request_id()),
+            pending_creation_acks: parking_lot::Mutex::new(HashMap::new()),
+            topology_lock: tokio::sync::Mutex::new(()),
+            topology_sync_started: AtomicBool::new(false),
         }
     }
 
@@ -410,57 +492,11 @@ impl MultiRaftCoordinator {
         metrics: Arc<CacheMetrics>,
         debounce: Duration,
     ) -> Self {
-        let router_config = RouterConfig::new(config.num_shards);
-        let router = Arc::new(ShardRouter::new(router_config));
-        let leader_tracker = Arc::new(ShardLeaderTracker::new(node_id));
-        let leader_broadcaster = ShardLeaderBroadcaster::new(debounce);
-
-        // Create shard registry for stable shard metadata
-        let shard_registry = Arc::new(ShardRegistry::new(config.num_shards));
-
-        // Create shard placement with HashRing
-        // Use >= 256 vnodes per node to prevent data skew in distribution
-        let placement_config = PlacementConfig::new(config.replica_factor).with_vnodes(256);
-        let shard_placement = Arc::new(ShardPlacement::new(config.num_shards, placement_config));
-
-        // Create shard forwarder for cross-node request forwarding
-        let shard_forwarder = Arc::new(ShardForwarder::new(
-            node_id,
-            ShardForwardingConfig::default(),
-        ));
-
-        Self {
-            node_id,
-            config,
-            state: RwLock::new(CoordinatorState::Initializing),
-            router,
-            shard_configs: RwLock::new(HashMap::new()),
-            metrics,
-            operations_total: AtomicU64::new(0),
-            start_time: Instant::now(),
-            running: AtomicBool::new(false),
-            leader_tracker,
-            leader_broadcaster,
-            shard_registry,
-            shard_placement,
-            migration_coordinator: RwLock::new(None),
-            migration_orchestrator: RwLock::new(None),
-            raft_migration_coordinator: RwLock::new(None),
-            node_addresses: RwLock::new(HashMap::new()),
-            storage_manager: RwLock::new(None),
-            last_recovery_stats: RwLock::new(None),
-            shard_forwarder,
-            forwarding_enabled: true,
-            shard_raft_manager: Arc::new(RwLock::new(None)),
-            shard_transport: RwLock::new(None),
-            local_raft_addr: "127.0.0.1:9000".to_string(),
-            node_router: RwLock::new(None),
-            slot_table: RwLock::new(None),
-            slot_control_plane: RwLock::new(None),
-            slot_migrator: RwLock::new(None),
-            next_request_id: AtomicU64::new(1),
-            pending_slot_scans: Arc::new(parking_lot::RwLock::new(HashMap::new())),
-        }
+        let config = MultiRaftConfig {
+            leader_broadcast_debounce: debounce,
+            ..config
+        };
+        Self::new(node_id, config, metrics)
     }
 
     /// Initialize the coordinator and create shards.
@@ -493,6 +529,17 @@ impl MultiRaftCoordinator {
         Ok(())
     }
 
+    /// Build the configuration for a shard.
+    fn shard_config(&self, shard_id: ShardId) -> ShardConfig {
+        ShardConfig {
+            default_ttl: self.config.default_ttl,
+            default_tti: self.config.default_tti,
+            ..ShardConfig::new(shard_id, self.config.num_shards)
+                .with_replicas(self.config.replica_factor)
+                .with_max_capacity(self.config.shard_capacity)
+        }
+    }
+
     /// Create a single shard.
     ///
     /// # Concurrency Safety
@@ -513,9 +560,7 @@ impl MultiRaftCoordinator {
         }
 
         // Create shard config
-        let shard_config = ShardConfig::new(shard_id, self.config.num_shards)
-            .with_replicas(self.config.replica_factor)
-            .with_max_capacity(self.config.shard_capacity);
+        let shard_config = self.shard_config(shard_id);
 
         // Reserve the slot before any async operations
         shard_configs_guard.insert(shard_id, shard_config.clone());
@@ -540,63 +585,11 @@ impl MultiRaftCoordinator {
         // Set shard state to active
         shard.set_state(ShardState::Active);
 
-        // If per-shard Raft is enabled, create and attach ShardRaftNode
-        if let Some(manager) = self.shard_raft_manager.read().clone() {
-            // Get known peers from node_addresses
-            let peers: Vec<NodeId> = {
-                let addrs = self.node_addresses.read();
-                let mut peers: Vec<NodeId> = addrs.keys().copied().collect();
-                // Always include self
-                if !peers.contains(&self.node_id) {
-                    peers.push(self.node_id);
-                }
-                peers
-            };
-
-            // Create ShardRaftNode through the manager
-            match manager
-                .create_shard(shard_id, peers, shard.storage().clone())
-                .await
-            {
-                Ok(shard_raft_node) => {
-                    // Attach the ShardRaftNode to the shard
-                    shard.set_raft_node(shard_raft_node);
-                    tracing::info!(
-                        shard_id,
-                        node_id = self.node_id,
-                        "Created per-shard Raft node"
-                    );
-                }
-                Err(e) => {
-                    // ROLLBACK HAZARD FIX: If ShardRaftNode creation fails and per-shard
-                    // Raft was explicitly requested, we should fail the entire operation
-                    // rather than silently falling back. The caller can decide to retry
-                    // or handle the failure appropriately.
-                    tracing::error!(
-                        shard_id,
-                        error = %e,
-                        "Failed to create per-shard Raft node"
-                    );
-                    // Rollback the config entry since shard creation failed
-                    rollback();
-                    return Err(Error::Internal(format!(
-                        "Failed to create per-shard Raft node for shard {}: {}",
-                        shard_id, e
-                    )));
-                }
-            }
-        }
-
-        // Set leader based on Raft state or default to self in Phase 1
-        if shard.is_raft_enabled() {
-            // In Phase 2, leadership is determined by Raft consensus
-            // Initially no leader until election completes
-            shard.set_leader(None);
-            shard.set_is_leader(false);
-        } else {
-            // In Phase 1 (no per-shard Raft), the local node is the leader for its own shards
-            shard.set_leader(Some(self.node_id));
-            shard.set_is_leader(true);
+        // If per-shard Raft was requested, fail the entire operation rather than
+        // silently falling back. The caller can decide to retry.
+        if let Err(e) = self.set_up_shard_leadership(&shard).await {
+            rollback();
+            return Err(e);
         }
 
         // Register with router
@@ -616,6 +609,45 @@ impl MultiRaftCoordinator {
         Ok(shard)
     }
 
+    /// Create the shard's Raft node if per-shard Raft is enabled, and set the
+    /// initial leader.
+    async fn set_up_shard_leadership(&self, shard: &Arc<Shard>) -> Result<()> {
+        let shard_id = shard.id();
+        let Some(manager) = self.shard_raft_manager() else {
+            // In Phase 1 (no per-shard Raft), the local node is the leader for its own shards
+            shard.set_leader(Some(self.node_id));
+            shard.set_is_leader(true);
+            return Ok(());
+        };
+
+        // The known nodes, always including this one
+        let mut peers = self.get_known_peers();
+        peers.push(self.node_id);
+
+        let shard_raft_node = manager
+            .create_shard(shard_id, peers, shard.storage().clone())
+            .await
+            .map_err(|e| {
+                tracing::error!(shard_id, error = %e, "Failed to create per-shard Raft node");
+                Error::Internal(format!(
+                    "Failed to create per-shard Raft node for shard {}: {}",
+                    shard_id, e
+                ))
+            })?;
+        shard.set_raft_node(shard_raft_node);
+
+        // In Phase 2, leadership is determined by Raft consensus
+        // Initially no leader until election completes
+        shard.set_leader(None);
+        shard.set_is_leader(false);
+        tracing::info!(
+            shard_id,
+            node_id = self.node_id,
+            "Created per-shard Raft node"
+        );
+        Ok(())
+    }
+
     /// Remove a shard.
     pub async fn remove_shard(&self, shard_id: ShardId) -> Result<()> {
         let shard = self
@@ -629,11 +661,39 @@ impl MultiRaftCoordinator {
         // Unregister from storage manager if enabled
         if let Some(storage_manager) = self.storage_manager.read().as_ref() {
             storage_manager.unregister_shard(shard_id);
+            // Otherwise the shard would come back with the next recovery
+            storage_manager.remove_shard_metadata(shard_id)?;
+        }
+
+        // Stop its Raft node, which would go on taking part in the group
+        if let Some(manager) = self.shard_raft_manager() {
+            match manager.remove_shard(shard_id).await {
+                Ok(()) | Err(Error::ShardNotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
         }
 
         tracing::info!(shard_id = shard_id, "Removed shard");
 
         Ok(())
+    }
+
+    /// Remove a shard that has not been given any slots.
+    fn discard_unused_shard(&self, shard_id: ShardId) {
+        self.router.unregister_shard(shard_id);
+        self.shard_configs.write().remove(&shard_id);
+        if let Some(storage_manager) = self.storage_manager.read().as_ref() {
+            storage_manager.unregister_shard(shard_id);
+        }
+
+        let runtime = tokio::runtime::Handle::try_current();
+        if let (Some(manager), Ok(runtime)) = (self.shard_raft_manager(), runtime) {
+            runtime.spawn(async move {
+                if let Err(e) = manager.remove_shard(shard_id).await {
+                    tracing::warn!(shard_id, error = %e, "Failed to remove unused shard");
+                }
+            });
+        }
     }
 
     /// Get the current state.
@@ -656,7 +716,30 @@ impl MultiRaftCoordinator {
     ///
     /// During migration, if data isn't found in the new owner, falls back to
     /// the old owner (source shard) to maintain read availability.
+    ///
+    /// With per-shard Raft, `ShardRaftConfig::read_mode` decides which replica may
+    /// answer.
     pub async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+        if self.is_per_shard_raft_enabled() {
+            let asks_leader = match self.config.shard_raft_config.read_mode {
+                ShardReadMode::Local => false,
+                ShardReadMode::Linearizable => true,
+                // Nor may the leader answer alone while the slot is migrating, or if
+                // it knows that the slot has moved
+                ShardReadMode::LeaderOnly => {
+                    let (shard_id, migrating_from) = self.route_write(key);
+                    migrating_from.is_some()
+                        || !self.get_shard(shard_id).is_some_and(|shard| {
+                            shard.is_raft_leader()
+                                && shard.storage().slot_released_at(key).is_none()
+                        })
+                }
+            };
+            if asks_leader {
+                return self.consistent_get(key).await;
+            }
+        }
+
         self.operations_total.fetch_add(1, Ordering::Relaxed);
 
         let start = Instant::now();
@@ -666,24 +749,27 @@ impl MultiRaftCoordinator {
 
         // Route to the correct shard
         let result = if let Some(route) = route_info {
-            // Slot-based routing: get from the new owner first
-            let value = if let Some(shard) = self.router.get_shard(route.shard_id) {
-                // If shard is active, use normal get()
-                // If shard is inactive (e.g., being removed), read directly from storage
-                if shard.is_active() {
-                    shard.get(key).await
-                } else {
-                    // Shard is inactive but still has data - read directly from storage
-                    shard.storage().get(key).await
-                }
-            } else {
-                None
+            // Slot-based routing: get from the new owner first. Read directly from
+            // storage, because an inactive shard (e.g., being removed) still has data.
+            let StoredRead {
+                value,
+                slot_moved,
+                is_leftover,
+            } = match self.router.get_shard(route.shard_id) {
+                Some(shard) => shard.storage().read(key).await,
+                None => StoredRead::default(),
             };
 
-            // If slot is migrating and value not found, try the source shard
-            if value.is_none() {
-                // First try the immediate source shard
-                if let Some(source_shard_id) = route.state.source_shard() {
+            // If slot is migrating and value not found, try the source shard. Also if
+            // the owner has only got the slot back and its value may be an old one.
+            if value.is_none() || is_leftover || slot_moved.is_some() {
+                // First try the immediate source shard. Once the slot is imported,
+                // the new owner has all data and a miss there is a real miss.
+                let source_shard = route
+                    .state
+                    .source_shard()
+                    .filter(|_| route.state.is_migrating());
+                if let Some(source_shard_id) = source_shard {
                     if source_shard_id != route.shard_id {
                         // Try reading from source shard (data might not have migrated yet)
                         if let Some(source_shard) = self.router.get_shard(source_shard_id) {
@@ -691,12 +777,24 @@ impl MultiRaftCoordinator {
                             let storage = source_shard.storage();
                             let source_value = storage.get(key).await;
                             if source_value.is_some() {
+                                self.metrics.record_get(true, start.elapsed());
                                 return Ok(source_value);
+                            }
+                        }
+
+                        // It may have moved between the two reads
+                        if let Some(shard) = self.router.get_shard(route.shard_id) {
+                            let moved_value = shard.storage().get(key).await;
+                            if moved_value.is_some() {
+                                self.metrics.record_get(true, start.elapsed());
+                                return Ok(moved_value);
                             }
                         }
                     }
                 }
+            }
 
+            if value.is_none() {
                 // Second fallback: search ALL inactive shards for the data.
                 // This handles two-hop migrations where data was at shard A,
                 // A was removed (data should go to B), B was removed (should go to C),
@@ -713,6 +811,7 @@ impl MultiRaftCoordinator {
                                 expected_source = ?route.state.source_shard(),
                                 "Found data on unexpected shard during two-hop fallback"
                             );
+                            self.metrics.record_get(true, start.elapsed());
                             return Ok(fallback_value);
                         }
                     }
@@ -732,7 +831,7 @@ impl MultiRaftCoordinator {
                         .map(|n| n.is_leader())
                         .unwrap_or(true); // Assume leader if no Raft manager
 
-                    // Get the actual leader for logging
+                    // Get the actual leader
                     let leader_node = self
                         .shard_raft_manager
                         .read()
@@ -746,11 +845,7 @@ impl MultiRaftCoordinator {
                             if leader_node != self.node_id {
                                 // Forward to the leader node
                                 let command = CacheCommand::get(key.to_vec());
-                                match self
-                                    .shard_forwarder
-                                    .forward_to_node(leader_node, shard_id, command)
-                                    .await
-                                {
+                                match self.forward_to_node(leader_node, shard_id, command).await {
                                     Ok(forward_result) => {
                                         if forward_result.value.is_some() {
                                             self.metrics.record_get(true, start.elapsed());
@@ -792,12 +887,10 @@ impl MultiRaftCoordinator {
                         // Forward to the leader node
                         let command = CacheCommand::get(key.to_vec());
                         match self
-                            .shard_forwarder
-                            .forward_to_node(leader_node, *shard_id, command)
+                            .forward_to_leader(*shard_id, Some(leader_node), command)
                             .await
                         {
-                            Ok(forward_result) => {
-                                let value = forward_result.value;
+                            Ok(value) => {
                                 self.metrics.record_get(value.is_some(), start.elapsed());
                                 return Ok(value);
                             }
@@ -891,180 +984,9 @@ impl MultiRaftCoordinator {
     /// In Phase 2 (per-shard Raft), if the local node is not the shard leader,
     /// the request is forwarded to the leader.
     pub async fn put(&self, key: impl Into<Bytes>, value: impl Into<Bytes>) -> Result<()> {
-        self.operations_total.fetch_add(1, Ordering::Relaxed);
-
-        let key = key.into();
-        let value = value.into();
-
-        let start = Instant::now();
-
-        // Use slot-based routing if enabled
-        let target_shard_id = self
-            .slot_table
-            .read()
-            .as_ref()
-            .map(|t| t.route(&key).shard_id);
-
-        // Route to the correct shard
-        let result = if let Some(shard_id) = target_shard_id {
-            // Slot-based routing: put to the specific shard
-            if let Some(shard) = self.router.get_shard(shard_id) {
-                shard.put(key.clone(), value.clone()).await
-            } else {
-                Err(Error::ShardNotFound(shard_id))
-            }
-        } else {
-            // Fall back to hash-based routing
-            self.router
-                .put(key.clone(), value.clone())
-                .await
-                .map(|_| ())
-        };
-
-        match &result {
-            Ok(_) => {
-                self.metrics.record_put(true, start.elapsed());
-                result.map(|_| ())
-            }
-            Err(Error::ShardNotFound(shard_id)) if self.forwarding_enabled => {
-                // Check if we know the shard leader on another node
-                if let Some(leader_node) = self.leader_tracker.get_leader(*shard_id) {
-                    if leader_node != self.node_id {
-                        // Forward to the leader node
-                        let command = CacheCommand::put(key.to_vec(), value.to_vec());
-                        match self
-                            .shard_forwarder
-                            .forward_to_node(leader_node, *shard_id, command)
-                            .await
-                        {
-                            Ok(forward_result) => {
-                                self.metrics
-                                    .record_put(forward_result.success, start.elapsed());
-                                if forward_result.success {
-                                    // Wait for replication to local storage (max 1 second)
-                                    // This ensures read-your-writes consistency for the calling node
-                                    // Pass expected value hash to verify the correct value is replicated
-                                    let _ = self
-                                        .wait_for_local_visibility(
-                                            *shard_id,
-                                            &key,
-                                            Some(Self::hash_value(&value)),
-                                            Duration::from_secs(1),
-                                        )
-                                        .await;
-                                    return Ok(());
-                                } else {
-                                    return Err(Error::RemoteError(
-                                        forward_result
-                                            .error
-                                            .unwrap_or_else(|| "unknown error".into()),
-                                    ));
-                                }
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    shard_id = *shard_id,
-                                    leader_node = leader_node,
-                                    error = %e,
-                                    "Shard forward failed for PUT"
-                                );
-                                self.metrics.record_put(false, start.elapsed());
-                                return Err(e);
-                            }
-                        }
-                    }
-                }
-                // No leader known or we are the leader - return original error
-                self.metrics.record_put(false, start.elapsed());
-                Err(Error::ShardLeaderUnknown(*shard_id))
-            }
-            // Handle NotLeader error in Phase 2 (per-shard Raft)
-            Err(Error::Raft(crate::error::RaftError::NotLeader { leader }))
-                if self.forwarding_enabled =>
-            {
-                // Compute the shard_id for this key (use slot-based routing if enabled)
-                let shard_id = self
-                    .slot_table
-                    .read()
-                    .as_ref()
-                    .map(|t| t.route(&key).shard_id)
-                    .unwrap_or_else(|| self.router.shard_for_key(&key));
-
-                // Determine leader to forward to
-                let leader_node = leader
-                    .or_else(|| self.leader_tracker.get_leader(shard_id))
-                    .or_else(|| {
-                        // Try to get from the ShardRaftNode's leader_id
-                        self.shard_raft_manager
-                            .read()
-                            .as_ref()
-                            .and_then(|m| m.get_shard(shard_id))
-                            .and_then(|n| n.leader_id())
-                    });
-
-                if let Some(leader_node) = leader_node {
-                    if leader_node != self.node_id {
-                        tracing::debug!(
-                            node_id = self.node_id,
-                            shard_id,
-                            leader_node,
-                            "Forwarding PUT to shard leader (NotLeader)"
-                        );
-
-                        // Forward to the leader node
-                        let command = CacheCommand::put(key.to_vec(), value.to_vec());
-                        match self
-                            .shard_forwarder
-                            .forward_to_node(leader_node, shard_id, command)
-                            .await
-                        {
-                            Ok(forward_result) => {
-                                self.metrics
-                                    .record_put(forward_result.success, start.elapsed());
-                                if forward_result.success {
-                                    // Wait for replication to local storage (max 1 second)
-                                    // This ensures read-your-writes consistency for the calling node
-                                    // Pass expected value hash to verify the correct value is replicated
-                                    let _ = self
-                                        .wait_for_local_visibility(
-                                            shard_id,
-                                            &key,
-                                            Some(Self::hash_value(&value)),
-                                            Duration::from_secs(1),
-                                        )
-                                        .await;
-                                    return Ok(());
-                                } else {
-                                    return Err(Error::RemoteError(
-                                        forward_result
-                                            .error
-                                            .unwrap_or_else(|| "unknown error".into()),
-                                    ));
-                                }
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    shard_id,
-                                    leader_node,
-                                    error = %e,
-                                    "Shard forward failed for PUT (NotLeader)"
-                                );
-                                self.metrics.record_put(false, start.elapsed());
-                                return Err(e);
-                            }
-                        }
-                    }
-                }
-
-                // No leader known - return error
-                self.metrics.record_put(false, start.elapsed());
-                Err(Error::ShardLeaderUnknown(shard_id))
-            }
-            Err(_) => {
-                self.metrics.record_put(false, start.elapsed());
-                result.map(|_| ())
-            }
-        }
+        let (key, value) = (key.into(), value.into());
+        self.put_command(&key, CacheCommand::put(key.to_vec(), value.to_vec()))
+            .await
     }
 
     /// Put a value with TTL.
@@ -1077,158 +999,70 @@ impl MultiRaftCoordinator {
         value: impl Into<Bytes>,
         ttl: Duration,
     ) -> Result<()> {
+        let (key, value) = (key.into(), value.into());
+        self.put_command(
+            &key,
+            CacheCommand::put_with_ttl(key.to_vec(), value.to_vec(), ttl),
+        )
+        .await
+    }
+
+    /// Run a Put command on the shard that owns the key.
+    async fn put_command(&self, key: &Bytes, command: CacheCommand) -> Result<()> {
         self.operations_total.fetch_add(1, Ordering::Relaxed);
-
-        let key = key.into();
-        let value = value.into();
-
         let start = Instant::now();
-        let result = self
-            .router
-            .put_with_ttl(key.clone(), value.clone(), ttl)
-            .await;
 
-        match &result {
-            Ok(_) => {
-                self.metrics.record_put(true, start.elapsed());
-                result.map(|_| ())
-            }
-            Err(Error::ShardNotFound(shard_id)) if self.forwarding_enabled => {
-                // Check if we know the shard leader on another node
-                if let Some(leader_node) = self.leader_tracker.get_leader(*shard_id) {
-                    if leader_node != self.node_id {
-                        // Forward to the leader node
-                        let command = CacheCommand::put_with_ttl(key.to_vec(), value.to_vec(), ttl);
-                        match self
-                            .shard_forwarder
-                            .forward_to_node(leader_node, *shard_id, command)
-                            .await
-                        {
-                            Ok(forward_result) => {
-                                self.metrics
-                                    .record_put(forward_result.success, start.elapsed());
-                                if forward_result.success {
-                                    // Wait for replication to local storage (max 1 second)
-                                    // This ensures read-your-writes consistency for the calling node
-                                    // Pass expected value hash to verify the correct value is replicated
-                                    let _ = self
-                                        .wait_for_local_visibility(
-                                            *shard_id,
-                                            &key,
-                                            Some(Self::hash_value(&value)),
-                                            Duration::from_secs(1),
-                                        )
-                                        .await;
-                                    return Ok(());
-                                } else {
-                                    return Err(Error::RemoteError(
-                                        forward_result
-                                            .error
-                                            .unwrap_or_else(|| "unknown error".into()),
-                                    ));
-                                }
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    shard_id = *shard_id,
-                                    leader_node = leader_node,
-                                    error = %e,
-                                    "Shard forward failed for PUT_WITH_TTL"
-                                );
-                                self.metrics.record_put(false, start.elapsed());
-                                return Err(e);
-                            }
-                        }
-                    }
+        let deadline = start + SLOT_MOVED_TIMEOUT;
+        let (mut shard_id, mut migrating_from) = self.route_write(key);
+        let result = loop {
+            if let Err(e) = self.release_migration_source(key).await {
+                if Instant::now() >= deadline {
+                    break Err(e);
                 }
-                // No leader known or we are the leader - return original error
-                self.metrics.record_put(false, start.elapsed());
-                Err(Error::ShardLeaderUnknown(*shard_id))
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                (shard_id, migrating_from) = self.route_write(key);
+                continue;
             }
-            // Handle NotLeader error in Phase 2 (per-shard Raft)
-            Err(Error::Raft(crate::error::RaftError::NotLeader { leader }))
-                if self.forwarding_enabled =>
-            {
-                // Compute the shard_id for this key (use slot-based routing if enabled)
-                let shard_id = self
-                    .slot_table
-                    .read()
-                    .as_ref()
-                    .map(|t| t.route(&key).shard_id)
-                    .unwrap_or_else(|| self.router.shard_for_key(&key));
-
-                // Determine leader to forward to
-                let leader_node = leader
-                    .or_else(|| self.leader_tracker.get_leader(shard_id))
-                    .or_else(|| {
-                        self.shard_raft_manager
-                            .read()
-                            .as_ref()
-                            .and_then(|m| m.get_shard(shard_id))
-                            .and_then(|n| n.leader_id())
-                    });
-
-                if let Some(leader_node) = leader_node {
-                    if leader_node != self.node_id {
-                        tracing::debug!(
-                            node_id = self.node_id,
-                            shard_id,
-                            leader_node,
-                            "Forwarding PUT_WITH_TTL to shard leader (NotLeader)"
-                        );
-
-                        let command = CacheCommand::put_with_ttl(key.to_vec(), value.to_vec(), ttl);
-                        match self
-                            .shard_forwarder
-                            .forward_to_node(leader_node, shard_id, command)
-                            .await
-                        {
-                            Ok(forward_result) => {
-                                self.metrics
-                                    .record_put(forward_result.success, start.elapsed());
-                                if forward_result.success {
-                                    // Wait for replication to local storage (max 1 second)
-                                    // This ensures read-your-writes consistency for the calling node
-                                    // Pass expected value hash to verify the correct value is replicated
-                                    let _ = self
-                                        .wait_for_local_visibility(
-                                            shard_id,
-                                            &key,
-                                            Some(Self::hash_value(&value)),
-                                            Duration::from_secs(1),
-                                        )
-                                        .await;
-                                    return Ok(());
-                                } else {
-                                    return Err(Error::RemoteError(
-                                        forward_result
-                                            .error
-                                            .unwrap_or_else(|| "unknown error".into()),
-                                    ));
-                                }
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    shard_id,
-                                    leader_node,
-                                    error = %e,
-                                    "Shard forward failed for PUT_WITH_TTL (NotLeader)"
-                                );
-                                self.metrics.record_put(false, start.elapsed());
-                                return Err(e);
-                            }
-                        }
-                    }
+            match self.write_to_shard(shard_id, &command).await {
+                Err(Error::SlotMoved { epoch }) if Instant::now() < deadline => {
+                    self.find_moved_slot(key, shard_id, epoch).await;
+                    (shard_id, migrating_from) = self.route_write(key);
+                    continue;
                 }
-
-                self.metrics.record_put(false, start.elapsed());
-                Err(Error::ShardLeaderUnknown(shard_id))
+                Err(e) => break Err(e),
+                Ok(()) => {}
             }
-            Err(_) => {
-                self.metrics.record_put(false, start.elapsed());
-                result.map(|_| ())
+
+            // If the slot was given to another shard in the meantime, its migration
+            // may have missed this write
+            let (new_shard_id, new_migrating_from) = self.route_write(key);
+            migrating_from = new_migrating_from;
+            if new_shard_id == shard_id {
+                break Ok(());
+            }
+            shard_id = new_shard_id;
+        };
+        self.metrics.record_put(result.is_ok(), start.elapsed());
+        result?;
+
+        if let Some(source_shard) = migrating_from {
+            // The source still holds the old value. Remove it, so that reads which
+            // fall back to the source do not find it. This may arrive late, when the
+            // source owns the slot again. Then it has no effect.
+            let delete = CacheCommand::DeleteReleased {
+                key: key.to_vec(),
+                epoch: self.get_slot_table_epoch(),
+            };
+            if let Err(e) = self.delete_old_copy(source_shard, &delete).await {
+                tracing::warn!(
+                    source_shard,
+                    shard_id,
+                    error = %e,
+                    "Failed to remove overwritten key from migration source"
+                );
             }
         }
+        Ok(())
     }
 
     /// Delete a key from the cache.
@@ -1237,118 +1071,365 @@ impl MultiRaftCoordinator {
     /// the request is automatically forwarded.
     pub async fn delete(&self, key: &[u8]) -> Result<()> {
         self.operations_total.fetch_add(1, Ordering::Relaxed);
-
         let start = Instant::now();
-        let result = self.router.delete(key).await;
 
-        match &result {
-            Ok(_) => {
-                self.metrics.record_delete(start.elapsed());
-                result.map(|_| ())
+        let command = CacheCommand::delete(key.to_vec());
+        let deadline = start + SLOT_MOVED_TIMEOUT;
+        let mut result = Ok(());
+        let (mut shard_id, mut migrating_from) = self.route_write(key);
+        loop {
+            if let Err(e) = self.release_migration_source(key).await {
+                // The delete below reaches the source as well, or fails
+                tracing::debug!(error = %e, "Failed to release migrating slot");
             }
-            Err(Error::ShardNotFound(shard_id)) if self.forwarding_enabled => {
-                // Check if we know the shard leader on another node
-                if let Some(leader_node) = self.leader_tracker.get_leader(*shard_id) {
-                    if leader_node != self.node_id {
-                        // Forward to the leader node
-                        let command = CacheCommand::delete(key.to_vec());
-                        match self
-                            .shard_forwarder
-                            .forward_to_node(leader_node, *shard_id, command)
-                            .await
-                        {
-                            Ok(forward_result) => {
-                                self.metrics.record_delete(start.elapsed());
-                                if forward_result.success {
-                                    return Ok(());
-                                } else {
-                                    return Err(Error::RemoteError(
-                                        forward_result
-                                            .error
-                                            .unwrap_or_else(|| "unknown error".into()),
-                                    ));
-                                }
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    shard_id = *shard_id,
-                                    leader_node = leader_node,
-                                    error = %e,
-                                    "Shard forward failed for DELETE"
-                                );
-                                return Err(e);
-                            }
-                        }
-                    }
+
+            // Reads fall back to shards that are migrating away, so the key has to
+            // go there too. Do that first: once it is gone from the source, the
+            // migration cannot read it any more. A copy that is already on its way
+            // is taken back before the migration completes.
+            let old_copies = self
+                .router
+                .all_shards()
+                .into_iter()
+                .filter(|shard| !shard.is_active() && shard.storage().contains(key))
+                .map(|shard| shard.id())
+                .chain(migrating_from)
+                .filter(|id| *id != shard_id)
+                .collect::<HashSet<ShardId>>();
+            for shard_id in old_copies {
+                result = result.and(self.delete_old_copy(shard_id, &command).await);
+            }
+            match self.write_to_shard(shard_id, &command).await {
+                Err(Error::SlotMoved { epoch }) if Instant::now() < deadline => {
+                    self.find_moved_slot(key, shard_id, epoch).await;
+                    (shard_id, migrating_from) = self.route_write(key);
+                    continue;
                 }
-                // No leader known or we are the leader - return original error
-                Err(Error::ShardLeaderUnknown(*shard_id))
+                deleted => result = result.and(deleted),
             }
-            // Handle NotLeader error in Phase 2 (per-shard Raft)
-            Err(Error::Raft(crate::error::RaftError::NotLeader { leader }))
-                if self.forwarding_enabled =>
-            {
-                // Compute the shard_id for this key
-                let shard_id = self.router.shard_for_key(key);
 
-                // Determine leader to forward to
-                let leader_node = leader
-                    .or_else(|| self.leader_tracker.get_leader(shard_id))
-                    .or_else(|| {
-                        self.shard_raft_manager
-                            .read()
-                            .as_ref()
-                            .and_then(|m| m.get_shard(shard_id))
-                            .and_then(|n| n.leader_id())
-                    });
+            // Delete it from the new owner as well if the slot was given to another
+            // shard in the meantime
+            let (new_shard_id, new_migrating_from) = self.route_write(key);
+            if new_shard_id == shard_id || result.is_err() {
+                break;
+            }
+            (shard_id, migrating_from) = (new_shard_id, new_migrating_from);
+        }
 
-                if let Some(leader_node) = leader_node {
-                    if leader_node != self.node_id {
-                        tracing::debug!(
-                            node_id = self.node_id,
-                            shard_id,
-                            leader_node,
-                            "Forwarding DELETE to shard leader (NotLeader)"
-                        );
+        self.metrics.record_delete(start.elapsed());
+        result
+    }
 
-                        let command = CacheCommand::delete(key.to_vec());
-                        match self
-                            .shard_forwarder
-                            .forward_to_node(leader_node, shard_id, command)
-                            .await
-                        {
-                            Ok(forward_result) => {
-                                self.metrics.record_delete(start.elapsed());
-                                if forward_result.success {
-                                    return Ok(());
-                                } else {
-                                    return Err(Error::RemoteError(
-                                        forward_result
-                                            .error
-                                            .unwrap_or_else(|| "unknown error".into()),
-                                    ));
-                                }
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    shard_id,
-                                    leader_node,
-                                    error = %e,
-                                    "Shard forward failed for DELETE (NotLeader)"
-                                );
-                                return Err(e);
-                            }
-                        }
-                    }
+    /// Delete a key from a shard that does not own it any more.
+    async fn delete_old_copy(&self, shard_id: ShardId, command: &CacheCommand) -> Result<()> {
+        match self.write_to_shard(shard_id, command).await {
+            // It says that it does not own the key, and has deleted it
+            Err(Error::SlotMoved { .. }) => Ok(()),
+            result => result,
+        }
+    }
+
+    /// Make the shard a key's slot is migrating from turn away nodes that have not
+    /// heard of the move yet.
+    ///
+    /// Do this before the new owner takes a write. If those nodes could still write
+    /// the key to the old shard afterwards, the migration could not tell which of the
+    /// two writes is newer. Nor could it if the slot went back to the old shard, whose
+    /// log would not say that it had been away. So the new owner must not take the write
+    /// if this fails.
+    async fn release_migration_source(&self, key: &[u8]) -> Result<()> {
+        if !self.is_per_shard_raft_enabled() {
+            return Ok(()); // No other node uses the shards
+        }
+        let Some(route) = self.route_key_with_slot(key) else {
+            return Ok(());
+        };
+        let Some(source_shard) = Self::migration_source(&route) else {
+            return Ok(());
+        };
+        if let Some(shard) = self.router.get_shard(source_shard) {
+            let released_at = shard.storage().slot_released_at(key);
+            if released_at.is_some_and(|epoch| epoch < route.epoch.value()) {
+                // It may have got the slot back since. This replica need not know that
+                // yet if it is behind the leader.
+                if let Some(raft_node) = shard.raft_node() {
+                    raft_node.raft_node().catch_up_with_leader().await?;
                 }
-
-                Err(Error::ShardLeaderUnknown(shard_id))
             }
-            Err(_) => {
-                self.metrics.record_delete(start.elapsed());
-                result.map(|_| ())
+            if shard.storage().slot_released_at(key).is_some() {
+                return Ok(());
             }
         }
+
+        let command = CacheCommand::ReleaseSlot(self.handover(&route));
+        self.write_to_shard(source_shard, &command).await
+    }
+
+    /// Describe who owns a slot according to its route.
+    fn handover(&self, route: &super::slot_table::RouteResult) -> SlotHandover {
+        SlotHandover {
+            slot_id: route.slot_id,
+            total_slots: self.config.total_slots as u16,
+            epoch: route.epoch.value(),
+        }
+    }
+
+    /// Make this node forget all topology changes since a snapshot.
+    #[cfg(test)]
+    pub(crate) fn forget_topology_changes_since(&self, old: super::slot_table::SlotTableSnapshot) {
+        *self.slot_table.write() = Some(Arc::new(SlotTable::from_snapshot(old)));
+    }
+
+    /// Bring the route of a key up to date after its shard said that it has given
+    /// the slot away at `moved_epoch`.
+    async fn find_moved_slot(&self, key: &[u8], shard_id: ShardId, moved_epoch: u64) {
+        let Some(route) = self.route_key_with_slot(key) else {
+            return;
+        };
+        if route.shard_id != shard_id {
+            return;
+        }
+
+        let epoch = route.epoch.value();
+        if epoch > moved_epoch {
+            // The slot has come back since. The shard's log does not know that yet.
+            let command = CacheCommand::AcquireSlot(self.handover(&route));
+            match self.write_to_shard(shard_id, &command).await {
+                Ok(()) => return,
+                Err(e) => tracing::debug!(shard_id, error = %e, "Failed to acquire slot"),
+            }
+        } else {
+            let _topology_guard = self.topology_lock.lock().await;
+            if self.get_slot_table_epoch() <= epoch {
+                self.sync_with_newest_peer(moved_epoch).await;
+            }
+            if self.route_write(key).0 != shard_id {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    /// Clear all entries of a shard on every replica.
+    pub async fn clear_shard(&self, shard_id: ShardId) -> Result<()> {
+        self.write_to_shard(shard_id, &CacheCommand::clear()).await
+    }
+
+    /// Find the shard that takes writes for a key.
+    ///
+    /// Also returns the shard the key's slot is still being migrated from.
+    fn route_write(&self, key: &[u8]) -> (ShardId, Option<ShardId>) {
+        let Some(route) = self.route_key_with_slot(key) else {
+            return (self.router.shard_for_key(key), None);
+        };
+        (route.shard_id, Self::migration_source(&route))
+    }
+
+    /// The shard that a slot is still being migrated from.
+    fn migration_source(route: &super::slot_table::RouteResult) -> Option<ShardId> {
+        match route.state {
+            SlotState::Migrating { from, .. } if from != route.shard_id => Some(from),
+            _ => None,
+        }
+    }
+
+    /// Find the node that leads a shard, if it is known.
+    fn known_shard_leader(&self, shard_id: ShardId) -> Option<NodeId> {
+        self.leader_tracker.get_leader(shard_id).or_else(|| {
+            self.shard_raft_manager
+                .read()
+                .as_ref()
+                .and_then(|m| m.get_shard(shard_id))
+                .and_then(|n| n.leader_id())
+        })
+    }
+
+    /// Forward a command to the leader of a shard on another node.
+    async fn forward_to_leader(
+        &self,
+        shard_id: ShardId,
+        leader_hint: Option<NodeId>,
+        command: CacheCommand,
+    ) -> Result<Option<Bytes>> {
+        let result = self.send_to_leader(shard_id, leader_hint, command).await?;
+        match result.slot_moved {
+            Some(epoch) => Err(Error::SlotMoved { epoch }),
+            None => Self::forwarded_value(result),
+        }
+    }
+
+    /// Get the value a leader has returned, unless the command has failed there.
+    fn forwarded_value(result: ForwardResult) -> Result<Option<Bytes>> {
+        if result.success {
+            Ok(result.value)
+        } else {
+            Err(Error::RemoteError(
+                result.error.unwrap_or_else(|| "unknown error".into()),
+            ))
+        }
+    }
+
+    /// Send a command to the leader of a shard on another node.
+    async fn send_to_leader(
+        &self,
+        shard_id: ShardId,
+        leader_hint: Option<NodeId>,
+        command: CacheCommand,
+    ) -> Result<ForwardResult> {
+        let leader_node = leader_hint
+            .or_else(|| self.known_shard_leader(shard_id))
+            .filter(|leader| *leader != self.node_id)
+            .ok_or(Error::ShardLeaderUnknown(shard_id))?;
+
+        tracing::debug!(
+            node_id = self.node_id,
+            shard_id,
+            leader_node,
+            "Forwarding to shard leader"
+        );
+
+        self.forward_to_node(leader_node, shard_id, command)
+            .await
+            .map_err(|e| {
+                tracing::warn!(shard_id, leader_node, error = %e, "Shard forward failed");
+                e
+            })
+    }
+
+    /// Send a command to another node and record the outcome.
+    async fn forward_to_node(
+        &self,
+        node: NodeId,
+        shard_id: ShardId,
+        command: CacheCommand,
+    ) -> Result<ForwardResult> {
+        let start = Instant::now();
+        let result = self
+            .shard_forwarder
+            .forward_to_node(node, shard_id, command)
+            .await;
+        // A moved slot is not a failure, the caller tries the new shard
+        let success = matches!(&result, Ok(r) if r.success || r.slot_moved.is_some());
+        let timeout = matches!(&result, Err(Error::Timeout));
+        self.metrics
+            .record_forward(success, timeout, start.elapsed());
+        result
+    }
+
+    /// Run a write command on a shard, forwarding it to the leader if needed.
+    async fn write_to_shard(&self, shard_id: ShardId, command: &CacheCommand) -> Result<()> {
+        let shard = self.router.get_shard(shard_id);
+        let leader_hint = match &shard {
+            Some(shard) => match shard.execute_write(command.clone()).await {
+                Err(Error::Raft(RaftError::NotLeader { leader })) if self.forwarding_enabled => {
+                    leader
+                }
+                result => return result,
+            },
+            None if self.forwarding_enabled => None,
+            None => return Err(Error::ShardNotFound(shard_id)),
+        };
+
+        self.forward_to_leader(shard_id, leader_hint, command.clone())
+            .await?;
+
+        // Wait for replication to local storage (max 1 second). This ensures
+        // read-your-writes consistency for the calling node.
+        if let (CacheCommand::Put { key, value, .. }, Some(_)) = (command, &shard) {
+            let key = Bytes::copy_from_slice(key);
+            let value_hash = Self::hash_value(value);
+            let _ = self
+                .wait_for_local_visibility(shard_id, &key, Some(value_hash), Duration::from_secs(1))
+                .await;
+        }
+        Ok(())
+    }
+
+    /// Get a value with linearizable consistency.
+    ///
+    /// The shard's leader confirms its leadership with a quorum before reading.
+    /// If this node is not the leader, the read is forwarded.
+    pub async fn consistent_get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+        self.operations_total.fetch_add(1, Ordering::Relaxed);
+        let start = Instant::now();
+
+        let deadline = start + SLOT_MOVED_TIMEOUT;
+        let result = loop {
+            let (shard_id, migrating_from) = self.route_write(key);
+            let mut result = self.consistent_get_from_owner(shard_id, key).await;
+
+            // The key, or its latest value, may not have been copied to its new shard
+            // yet. That the old one has released the slot does not mean that it has been.
+            let is_copied = |read: &StoredRead| read.value.is_some() && !read.is_leftover;
+            if let (Ok(read), Some(source_shard)) = (&result, migrating_from) {
+                if !is_copied(read) {
+                    let source = self.consistent_get_from_shard(source_shard, key).await;
+                    result = match source {
+                        // Or it moved between the two reads
+                        Ok(StoredRead { value: None, .. }) => {
+                            self.consistent_get_from_owner(shard_id, key).await
+                        }
+                        source => source,
+                    };
+                }
+            }
+
+            match result {
+                Err(Error::SlotMoved { epoch }) if Instant::now() < deadline => {
+                    self.find_moved_slot(key, shard_id, epoch).await;
+                }
+                result => break result.map(|read| read.value),
+            }
+        };
+
+        let hit = matches!(result, Ok(Some(_)));
+        self.metrics.record_get(hit, start.elapsed());
+        result
+    }
+
+    /// Read a key from the shard that owns it. Fails if the shard says that it does not.
+    async fn consistent_get_from_owner(&self, shard_id: ShardId, key: &[u8]) -> Result<StoredRead> {
+        let read = self.consistent_get_from_shard(shard_id, key).await?;
+        match read.slot_moved {
+            Some(epoch) => Err(Error::SlotMoved { epoch }),
+            None => Ok(read),
+        }
+    }
+
+    /// Read a key from a shard.
+    async fn consistent_get_from_shard(&self, shard_id: ShardId, key: &[u8]) -> Result<StoredRead> {
+        let leader_hint = match self.router.get_shard(shard_id) {
+            Some(shard) => match shard.consistent_get(key).await {
+                Ok(read) => return Ok(read),
+                Err(Error::Raft(RaftError::NotLeader { leader })) if self.forwarding_enabled => {
+                    leader
+                }
+                Err(e) => return Err(e),
+            },
+            None if self.forwarding_enabled => None,
+            None => return Err(Error::ShardNotFound(shard_id)),
+        };
+        let result = self
+            .send_to_leader(shard_id, leader_hint, CacheCommand::get(key.to_vec()))
+            .await?;
+        match result.slot_moved {
+            Some(epoch) if !result.success => Err(Error::SlotMoved { epoch }),
+            slot_moved => Ok(StoredRead {
+                slot_moved,
+                is_leftover: result.is_leftover,
+                value: Self::forwarded_value(result)?,
+            }),
+        }
+    }
+
+    /// Check if a key exists in local storage.
+    pub fn contains(&self, key: &[u8]) -> bool {
+        let (shard_id, migrating_from) = self.route_write(key);
+        std::iter::once(shard_id)
+            .chain(migrating_from)
+            .filter_map(|id| self.router.get_shard(id))
+            .any(|shard| shard.storage().contains(key))
     }
 
     /// Get shard information.
@@ -1361,9 +1442,9 @@ impl MultiRaftCoordinator {
         self.router.get_shard(shard_id)
     }
 
-    /// Get the shard for a key.
+    /// Get the shard that owns a key.
     pub fn shard_for_key(&self, key: &[u8]) -> ShardId {
-        self.router.shard_for_key(key)
+        self.route_write(key).0
     }
 
     /// Get statistics.
@@ -1417,7 +1498,8 @@ impl MultiRaftCoordinator {
 
         // Create recovery coordinator
         let recovery_coordinator =
-            ShardRecoveryCoordinator::new(self.node_id, storage_manager.clone());
+            ShardRecoveryCoordinator::new(self.node_id, storage_manager.clone())
+                .with_default_expiration(self.config.default_ttl, self.config.default_tti);
 
         // Check if we have shards to recover
         if recovery_coordinator.has_shards_to_recover() {
@@ -1432,17 +1514,24 @@ impl MultiRaftCoordinator {
 
             // Register recovered shards with the router
             for (shard_id, recovered_shard) in recovered {
+                self.set_up_shard_leadership(&recovered_shard.shard).await?;
                 self.router.register_shard(recovered_shard.shard.clone());
 
                 // Store config
-                let shard_config = ShardConfig::new(shard_id, self.config.num_shards)
-                    .with_replicas(self.config.replica_factor)
-                    .with_max_capacity(self.config.shard_capacity);
-                self.shard_configs.write().insert(shard_id, shard_config);
+                let shard_config = self.shard_config(shard_id);
 
                 // Register with storage manager for future snapshots
-                let config = ShardConfig::new(shard_id, self.config.num_shards);
-                storage_manager.register_shard(&config);
+                storage_manager.register_shard(&shard_config);
+                self.shard_configs.write().insert(shard_id, shard_config);
+            }
+
+            // Create the shards that were never saved or could not be recovered
+            if self.config.auto_init_shards {
+                for shard_id in 0..self.config.num_shards {
+                    if self.router.get_shard(shard_id).is_none() {
+                        self.create_shard(shard_id).await?;
+                    }
+                }
             }
 
             // Store recovery stats
@@ -1463,16 +1552,13 @@ impl MultiRaftCoordinator {
                 "No shards to recover, creating new shards"
             );
             self.create_all_shards().await?;
-
-            // Register shards with storage manager
-            for shard_id in 0..self.config.num_shards {
-                let config = ShardConfig::new(shard_id, self.config.num_shards);
-                storage_manager.register_shard(&config);
-            }
         }
 
         *self.state.write() = CoordinatorState::Running;
         self.running.store(true, Ordering::Relaxed);
+
+        // Start the shard forwarder cleanup loop to prevent memory leaks
+        self.shard_forwarder.start_cleanup_loop();
 
         tracing::info!(
             node_id = self.node_id,
@@ -1510,11 +1596,11 @@ impl MultiRaftCoordinator {
             replicas: self.config.replica_factor,
             max_capacity: self.config.shard_capacity,
             state: shard.state().to_string(),
-            leader: shard.leader(),
+            leader: shard.raft_leader(),
             members: shard.members(),
-            term: shard.term(),
-            commit_index: shard.commit_index(),
-            applied_index: shard.applied_index(),
+            term: shard.raft_term(),
+            commit_index: shard.raft_commit_index(),
+            applied_index: shard.raft_applied_index(),
             last_snapshot_index: storage_manager.last_snapshot_index(shard_id),
             last_snapshot_term: storage_manager.last_snapshot_term(shard_id),
         };
@@ -1524,10 +1610,9 @@ impl MultiRaftCoordinator {
 
     /// Save the state of all shards.
     pub fn save_all_shard_states(&self) -> Result<()> {
-        for shard_id in 0..self.config.num_shards {
-            if self.router.get_shard(shard_id).is_some() {
-                self.save_shard_state(shard_id)?;
-            }
+        // Shards added at runtime have IDs outside 0..num_shards
+        for shard_id in self.router.shard_ids() {
+            self.save_shard_state(shard_id)?;
         }
         Ok(())
     }
@@ -1539,9 +1624,9 @@ impl MultiRaftCoordinator {
             return Vec::new();
         };
 
-        (0..self.config.num_shards)
-            .filter(|&shard_id| storage_manager.needs_snapshot(shard_id))
-            .collect()
+        let mut shard_ids = self.router.shard_ids();
+        shard_ids.retain(|&shard_id| storage_manager.needs_snapshot(shard_id));
+        shard_ids
     }
 
     /// Record that entries were applied to a shard (for snapshot triggering).
@@ -1656,11 +1741,11 @@ impl MultiRaftCoordinator {
 
     /// Get all leaders for all shards.
     pub fn shard_leaders(&self) -> HashMap<ShardId, Option<NodeId>> {
-        let mut leaders = HashMap::new();
-        for shard_id in 0..self.config.num_shards {
-            leaders.insert(shard_id, self.router.get_shard_leader(shard_id));
-        }
-        leaders
+        // Shards added at runtime have IDs outside 0..num_shards
+        (0..self.config.num_shards)
+            .chain(self.router.shard_ids())
+            .map(|shard_id| (shard_id, self.router.get_shard_leader(shard_id)))
+            .collect()
     }
 
     /// Sync shard leader information from ShardRaftManager to the router.
@@ -1677,7 +1762,7 @@ impl MultiRaftCoordinator {
         };
 
         let mut synced = 0;
-        for shard_id in 0..self.config.num_shards {
+        for shard_id in manager.shard_ids() {
             if let Some(shard_node) = manager.get_shard(shard_id) {
                 if let Some(leader_id) = shard_node.leader_id() {
                     self.set_shard_leader(shard_id, leader_id);
@@ -2070,6 +2155,10 @@ impl MultiRaftCoordinator {
     /// Enable Raft-native shard migration with custom configuration.
     pub fn enable_raft_migration_with_config(&self, config: RaftMigrationConfig) {
         let coordinator = RaftMigrationCoordinator::new(self.node_id, config);
+        let node_addresses = self.node_addresses.clone();
+        coordinator.set_node_address_resolver(Arc::new(move |node_id| {
+            node_addresses.read().get(&node_id).copied()
+        }));
         *self.raft_migration_coordinator.write() = Some(Arc::new(coordinator));
         tracing::info!(node_id = self.node_id, "Raft-native migration enabled");
     }
@@ -2119,6 +2208,7 @@ impl MultiRaftCoordinator {
     pub fn set_forwarding_enabled(&mut self, enabled: bool) {
         // Note: This requires &mut self because forwarding_enabled is not behind a lock
         // In production, you might want to make this atomic or use interior mutability
+        self.forwarding_enabled = enabled;
         tracing::info!(
             node_id = self.node_id,
             enabled = enabled,
@@ -2176,6 +2266,7 @@ impl MultiRaftCoordinator {
         // Create the shard Raft manager
         let shard_raft_manager = ShardRaftManagerBuilder::new(self.node_id, &self.local_raft_addr)
             .with_transport(shard_transport.clone())
+            .with_config(self.config.shard_raft_config.clone())
             .build()?;
 
         *self.shard_transport.write() = Some(shard_transport);
@@ -2280,6 +2371,11 @@ impl MultiRaftCoordinator {
                                     leader_id,
                                     "Synced shard leader to leader_tracker"
                                 );
+                            }
+
+                            // Keep the shard's own leadership flag in step
+                            if let Some(shard) = router.get_shard(shard_id) {
+                                shard.set_is_leader(leader_id == node_id);
                             }
 
                             // Then update router
@@ -2439,6 +2535,16 @@ impl MultiRaftCoordinator {
         coordinator.plan_migration(change)
     }
 
+    /// Plan a migration that a node change made necessary.
+    ///
+    /// There can be more of them than may run at the same time. The placement ring
+    /// already includes the change, so one that is not planned now never would be.
+    fn queue_raft_migration(&self, change: RaftMembershipChange) -> Result<RaftShardMigration> {
+        self.raft_migration_coordinator()
+            .ok_or_else(|| Error::Internal("Raft migration not enabled".to_string()))?
+            .queue_migration(change)
+    }
+
     /// Execute a Raft-native shard migration through all phases.
     pub async fn execute_raft_migration(&self, shard_id: ShardId) -> Result<()> {
         let coordinator = self
@@ -2490,11 +2596,12 @@ impl MultiRaftCoordinator {
         // Register the node's address
         self.register_node_address(node_id, addr);
 
+        // Calculate shard movements before adding the node. Afterwards the node
+        // already owns its shards and nothing would seem to move.
+        let movements = self.shard_placement.calculate_movements_on_add(node_id);
+
         // Add node to placement ring
         self.add_node_to_placement(node_id);
-
-        // Calculate shard movements
-        let movements = self.shard_placement.calculate_movements_on_add(node_id);
 
         if movements.is_empty() {
             tracing::info!(node_id, "Node joined, no shard movements needed");
@@ -2510,14 +2617,27 @@ impl MultiRaftCoordinator {
         // Plan migrations for each movement
         let mut migration_ids = Vec::new();
         for movement in movements {
-            // Create a transfer: add new node, remove from old
-            let change = RaftMembershipChange::transfer(
-                movement.shard_id,
-                movement.from_node,
-                movement.to_node,
-            );
+            // While there are fewer nodes than replicas, the new node only adds one
+            // and no old replica has to go
+            let keeps_old_replica = self
+                .get_shard_nodes(movement.shard_id)
+                .contains(&movement.from_node);
+            let change = if keeps_old_replica {
+                RaftMembershipChange::new(
+                    movement.shard_id,
+                    RaftChangeType::AddLearner,
+                    movement.to_node,
+                )
+            } else {
+                // Create a transfer: add new node, remove from old
+                RaftMembershipChange::transfer(
+                    movement.shard_id,
+                    movement.from_node,
+                    movement.to_node,
+                )
+            };
 
-            match self.plan_raft_migration(change) {
+            match self.queue_raft_migration(change) {
                 Ok(migration) => {
                     migration_ids.push(migration.id);
                     // Update shard registry
@@ -2571,7 +2691,7 @@ impl MultiRaftCoordinator {
                 movement.to_node,
             );
 
-            match self.plan_raft_migration(change) {
+            match self.queue_raft_migration(change) {
                 Ok(migration) => {
                     migration_ids.push(migration.id);
                     // Update shard registry
@@ -2613,11 +2733,18 @@ impl MultiRaftCoordinator {
             .clone()
             .ok_or_else(|| Error::Internal("Raft migration not enabled".to_string()))?;
 
+        let slots = Arc::new(tokio::sync::Semaphore::new(
+            coordinator.config().max_concurrent.max(1),
+        ));
         for migration in migrations {
             let coord = coordinator.clone();
+            let slots = slots.clone();
             let shard_id = migration.change.shard_id;
 
-            let handle = tokio::spawn(async move { coord.execute_migration(shard_id).await });
+            let handle = tokio::spawn(async move {
+                let _slot = slots.acquire().await;
+                coord.execute_migration(shard_id).await
+            });
             handles.push((shard_id, handle));
         }
 
@@ -2658,6 +2785,9 @@ impl MultiRaftCoordinator {
 
         // Stop the shard forwarder cleanup loop
         self.shard_forwarder.shutdown();
+
+        // Stop the slot migration loop
+        self.stop_slot_migration_loop();
 
         // Pause any ongoing migrations
         if let Some(ref coordinator) = *self.migration_coordinator.read() {
@@ -2777,6 +2907,7 @@ impl MultiRaftCoordinator {
         );
 
         // Sync cluster state from peers to catch up on any missed shard creations
+        let _topology_guard = self.topology_lock.lock().await;
         if let Err(e) = self.sync_cluster_state().await {
             tracing::warn!(
                 node_id = self.node_id,
@@ -2858,23 +2989,42 @@ impl MultiRaftCoordinator {
     /// # Returns
     ///
     /// Returns the new shard ID and the number of slots assigned.
-    pub async fn add_shard_dynamic(&self) -> Result<super::slot_control_plane::AddShardResult> {
+    ///
+    /// With `epochs` the change is ordered with those other nodes make at the same
+    /// time. Without it, change the topology from one node at a time.
+    pub async fn add_shard_dynamic(
+        &self,
+        epochs: Option<&dyn TopologyEpochs>,
+    ) -> Result<super::slot_control_plane::AddShardResult> {
         let control_plane = self
             .slot_control_plane
             .read()
             .clone()
             .ok_or_else(|| Error::Internal("Slot routing not enabled".to_string()))?;
 
-        // Add shard via control plane
-        let result = control_plane.add_shard()?;
+        // Create the actual shard before any slot points to it. If this fails,
+        // the slot table is untouched.
+        let shard_id = control_plane.reserve_shard_id();
+        self.create_shard(shard_id).await?;
+        let mut unused_shard = UnusedShard {
+            coordinator: self,
+            shard_id: Some(shard_id),
+        };
 
-        // Create the actual shard
-        self.create_shard(result.shard_id).await?;
+        // Assign slots to it via control plane
+        let migrator = self.slot_migrator();
+        let result = {
+            let _topology_guard = self.begin_topology_change(epochs).await?;
+            let _paused = pause_steps(&migrator).await;
+            let result = control_plane.add_shard_with_id(shard_id)?;
+            unused_shard.shard_id = None;
 
-        // Register migrations
-        if let Some(migrator) = self.slot_migrator.read().as_ref() {
-            migrator.register_from_reassignment(&result.reassignment.moves);
-        }
+            // Register migrations
+            if let Some(migrator) = &migrator {
+                migrator.register_from_reassignment(&result.reassignment.moves);
+            }
+            result
+        };
 
         // Broadcast to all peers
         let slot_assignments: Vec<(SlotId, ShardId)> = result
@@ -2920,9 +3070,15 @@ impl MultiRaftCoordinator {
     ///
     /// The shard is not immediately removed. It enters DRAINING state first,
     /// then TOMBSTONE, and finally gets garbage collected.
+    ///
+    /// If the shard is still receiving data from another shard that is being
+    /// removed, this waits for that data first.
+    ///
+    /// See `add_shard_dynamic` for `epochs`.
     pub async fn remove_shard_dynamic(
         &self,
         shard_id: ShardId,
+        epochs: Option<&dyn TopologyEpochs>,
     ) -> Result<super::slot_control_plane::RemoveShardResult> {
         let control_plane = self
             .slot_control_plane
@@ -2931,21 +3087,39 @@ impl MultiRaftCoordinator {
             .ok_or_else(|| Error::Internal("Slot routing not enabled".to_string()))?;
 
         // Remove shard via control plane
-        let result = control_plane.remove_shard(shard_id)?;
+        let migrator = self.slot_migrator();
+        let deadline = Instant::now() + INCOMING_DATA_TIMEOUT;
+        let result = loop {
+            if control_plane.is_ready_to_drain(shard_id)? {
+                let _topology_guard = self.begin_topology_change(epochs).await?;
+                let _paused = pause_steps(&migrator).await;
+                if control_plane.is_ready_to_drain(shard_id)? {
+                    let result = control_plane.remove_shard(shard_id)?;
+
+                    // Register migrations for each target shard
+                    if let Some(migrator) = &migrator {
+                        for (target_shard, slots) in &result.reassignments {
+                            for &slot_id in slots {
+                                migrator.register_migration(slot_id, shard_id, *target_shard);
+                            }
+                        }
+                    }
+                    break result;
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::Internal(format!(
+                    "Shard {} is still receiving data from a shard that is being removed",
+                    shard_id
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
 
         // Synchronize shard state with control plane
         if let Some(shard) = self.router.get_shard(shard_id) {
             shard.set_state(ShardState::Removing);
             tracing::info!(node_id = self.node_id, shard_id, "Marked shard as Removing");
-        }
-
-        // Register migrations for each target shard
-        if let Some(migrator) = self.slot_migrator.read().as_ref() {
-            for (target_shard, slots) in &result.reassignments {
-                for &slot_id in slots {
-                    migrator.register_migration(slot_id, shard_id, *target_shard);
-                }
-            }
         }
 
         // Broadcast shard removal to all peers so they update their slot tables
@@ -3075,90 +3249,23 @@ impl MultiRaftCoordinator {
         );
 
         // Add remote scan callback for cross-node slot scanning (required for shard removal).
-        // This calls into the coordinator's remote_slot_scan method which handles the RPC.
-        if self.node_router.read().is_some() {
-            let pending_scans = self.pending_slot_scans.clone();
-            let node_router = self.node_router.read().clone();
-            // Use a separate atomic counter for the callback since we can't clone the struct's AtomicU64
-            let callback_request_id = Arc::new(AtomicU64::new(1_000_000)); // Start at 1M to avoid collision
-
-            let remote_scan_callback: slot_migration::RemoteScanCallback =
-                Arc::new(move |target_node, shard_id, slot_id, cursor, limit| {
-                    let pending_scans = pending_scans.clone();
-                    let node_router = node_router.clone();
-                    let callback_request_id = callback_request_id.clone();
-
-                    Box::pin(async move {
-                        // Get the node router
-                        let router = node_router
-                            .ok_or_else(|| Error::Config("Node router not configured".into()))?;
-
-                        let request_id = callback_request_id.fetch_add(1, Ordering::SeqCst);
-                        let (tx, rx) = tokio::sync::oneshot::channel();
-
-                        // Register the pending request
-                        pending_scans.write().insert(request_id, tx);
-
-                        // Create and send the request
-                        let request = SlotScanRequest::new(
-                            request_id,
-                            shard_id,
-                            slot_id as u32,
-                            cursor,
-                            limit,
-                        );
-
-                        tracing::debug!(
-                            request_id,
-                            shard_id,
-                            slot_id,
-                            target_node,
-                            "Sending SlotScanRequest"
-                        );
-
-                        if let Err(e) = router
-                            .send_message(target_node, Message::SlotScanRequest(request))
-                            .await
-                        {
-                            pending_scans.write().remove(&request_id);
-                            return Err(e);
-                        }
-
-                        // Wait for response with timeout
-                        let timeout = tokio::time::timeout(Duration::from_secs(30), rx).await;
-
-                        match timeout {
-                            Ok(Ok(Ok(response))) => {
-                                if response.success {
-                                    tracing::debug!(
-                                        request_id,
-                                        keys_found = response.keys.len(),
-                                        "SlotScanRequest completed"
-                                    );
-                                    Ok((response.keys, response.next_cursor))
-                                } else {
-                                    Err(Error::RemoteError(
-                                        response
-                                            .error
-                                            .unwrap_or_else(|| "Remote scan failed".into()),
-                                    ))
-                                }
-                            }
-                            Ok(Ok(Err(e))) => Err(e),
-                            Ok(Err(_)) => {
-                                pending_scans.write().remove(&request_id);
-                                Err(Error::Internal("Slot scan request cancelled".into()))
-                            }
-                            Err(_) => {
-                                pending_scans.write().remove(&request_id);
-                                Err(Error::Timeout)
-                            }
-                        }
-                    })
-                });
-
-            accessor = accessor.with_remote_scan_callback(remote_scan_callback);
-        }
+        let shard_forwarder = self.shard_forwarder.clone();
+        accessor = accessor.with_remote_scan_callback(Arc::new(
+            move |target_node, shard_id, slot_id, cursor, limit| {
+                let shard_forwarder = shard_forwarder.clone();
+                Box::pin(async move {
+                    Self::scan_remote_slot(
+                        &shard_forwarder,
+                        target_node,
+                        shard_id,
+                        slot_id,
+                        cursor,
+                        limit,
+                    )
+                    .await
+                })
+            },
+        ));
 
         accessor = accessor.with_total_slots(self.config.total_slots);
 
@@ -3233,6 +3340,9 @@ impl MultiRaftCoordinator {
         &self,
         broadcast: ShardCreationBroadcast,
     ) -> Result<ShardCreationAck> {
+        let _topology_guard = self.topology_lock.lock().await;
+        let is_next_change = self.sync_missed_changes(broadcast.new_epoch).await;
+
         // Epoch protection: reject stale broadcasts
         let current_epoch = self.get_slot_table_epoch();
         if broadcast.new_epoch <= current_epoch {
@@ -3275,37 +3385,49 @@ impl MultiRaftCoordinator {
             }
         }
 
-        // Update slot table with new assignments using the broadcast epoch
-        // (not generating a new local epoch)
-        if let Some(slot_table) = self.slot_table.read().as_ref() {
-            if !broadcast.slot_assignments.is_empty() {
-                // Build a SlotReassignment with the broadcast epoch
-                let mut reassignment = super::slot_table::SlotReassignment::new(
-                    super::slot_table::Epoch::new(broadcast.new_epoch),
-                );
-
-                // For each slot, look up its current owner (from) and set new owner (to)
-                for (slot_id, _new_owner) in &broadcast.slot_assignments {
-                    let current_owner = slot_table.slot_owner(*slot_id);
-                    // The new owner is the new shard being created
-                    reassignment.add_move(*slot_id, current_owner, broadcast.shard_id);
-                }
-
-                // Apply the reassignment with the correct epoch
-                slot_table.apply_reassignment(&reassignment);
-
-                // Register migrations for affected slots
-                if let Some(migrator) = self.slot_migrator.read().as_ref() {
-                    migrator.register_from_reassignment(&reassignment.moves);
-                }
-            }
-        }
-
-        // Update control plane if present - register the remote shard
+        // Register the shard in the control plane so it can be removed later. Do it
+        // before a slot points to it, see `handle_get_topology`.
         if let Some(control_plane) = self.slot_control_plane.read().as_ref() {
-            // Register the shard in control plane so it can be removed later
             let slot_count = broadcast.slot_assignments.len();
             control_plane.register_remote_shard(broadcast.shard_id, slot_count);
+        }
+
+        if !is_next_change {
+            return Ok(ShardCreationAck::error(
+                broadcast.request_id,
+                current_epoch,
+                MISSED_CHANGE,
+            ));
+        }
+
+        // Update slot table with new assignments using the broadcast epoch
+        // (not generating a new local epoch)
+        let migrator = self.slot_migrator();
+        let _paused = pause_steps(&migrator).await;
+        if let Some(slot_table) = self.slot_table.read().as_ref() {
+            // Build a SlotReassignment with the broadcast epoch. Apply it even if no
+            // slot moves: the next change waits until this node has reached the epoch.
+            let mut reassignment = super::slot_table::SlotReassignment::new(
+                super::slot_table::Epoch::new(broadcast.new_epoch),
+            );
+
+            // For each slot, look up its current owner (from) and set new owner (to)
+            for (slot_id, _new_owner) in &broadcast.slot_assignments {
+                let current_owner = slot_table.slot_owner(*slot_id);
+                // The new owner is the new shard being created. A migration from
+                // a shard to itself would end with deleting the data.
+                if current_owner != broadcast.shard_id {
+                    reassignment.add_move(*slot_id, current_owner, broadcast.shard_id);
+                }
+            }
+
+            // Apply the reassignment with the correct epoch
+            slot_table.apply_reassignment(&reassignment);
+
+            // Register migrations for affected slots
+            if let Some(migrator) = &migrator {
+                migrator.register_from_reassignment(&reassignment.moves);
+            }
         }
 
         let new_epoch = self.get_slot_table_epoch();
@@ -3345,17 +3467,6 @@ impl MultiRaftCoordinator {
             return Ok(());
         }
 
-        let request_id = self.next_request_id();
-        let broadcast = ShardCreationBroadcast::new(
-            request_id,
-            shard_id,
-            slot_assignments,
-            new_epoch,
-            self.node_id,
-        );
-
-        let msg = crate::network::rpc::Message::ShardCreationBroadcast(broadcast);
-
         // Fan-out to all peers and wait for acknowledgments
         // This ensures peers have created the shard before migrations start
         let broadcast_timeout = std::time::Duration::from_secs(10);
@@ -3372,60 +3483,47 @@ impl MultiRaftCoordinator {
         let mut futures = Vec::new();
         for peer_id in &peers {
             if let Some(peer_addr) = self.get_node_address(*peer_id) {
-                let forwarder = self.shard_forwarder.clone();
-                let msg_clone = msg.clone();
                 let peer = *peer_id;
-                let node_id = self.node_id;
+
+                // Each peer gets its own request ID, which its ack refers to
+                let request_id = self.next_request_id();
+                let msg = Message::ShardCreationBroadcast(ShardCreationBroadcast::new(
+                    request_id,
+                    shard_id,
+                    slot_assignments.clone(),
+                    new_epoch,
+                    self.node_id,
+                ));
 
                 futures.push(async move {
-                    tracing::debug!(
-                        node_id,
-                        peer,
-                        %peer_addr,
-                        "Sending creation broadcast to peer (with response wait)"
-                    );
-
-                    let send_result = tokio::time::timeout(
-                        broadcast_timeout,
-                        forwarder.send_raw_message_with_response(peer, peer_addr, msg_clone),
-                    )
-                    .await;
-
-                    match send_result {
-                        Ok(Ok(response)) => {
-                            // Check if the ack indicates success
-                            if let crate::network::rpc::Message::ShardCreationAck(ack) = response {
-                                if ack.success {
-                                    tracing::debug!(
-                                        node_id,
-                                        peer,
-                                        peer_epoch = ack.local_epoch,
-                                        "Peer acknowledged shard creation"
-                                    );
-                                    return (peer, true);
-                                } else {
-                                    tracing::warn!(
-                                        peer,
-                                        error = ?ack.error,
-                                        "Peer failed to create shard"
-                                    );
-                                }
-                            } else {
-                                tracing::warn!(
-                                    peer,
-                                    "Unexpected response type to shard creation broadcast"
-                                );
-                            }
+                    let result = self
+                        .send_creation_broadcast(
+                            peer,
+                            peer_addr,
+                            request_id,
+                            msg,
+                            broadcast_timeout,
+                        )
+                        .await;
+                    match result {
+                        Ok(ack) if ack.success => {
+                            tracing::debug!(
+                                node_id = self.node_id,
+                                peer,
+                                peer_epoch = ack.local_epoch,
+                                "Peer acknowledged shard creation"
+                            );
+                            return (peer, true);
                         }
-                        Ok(Err(e)) => {
+                        Ok(ack) => {
+                            tracing::warn!(peer, error = ?ack.error, "Peer failed to create shard");
+                        }
+                        Err(e) => {
                             tracing::warn!(
                                 peer,
                                 error = %e,
-                                "Failed to send shard creation broadcast"
+                                "No ack from peer for shard creation broadcast"
                             );
-                        }
-                        Err(_) => {
-                            tracing::warn!(peer, "Timeout waiting for shard creation ack");
                         }
                     }
                     (peer, false)
@@ -3472,6 +3570,44 @@ impl MultiRaftCoordinator {
         Ok(())
     }
 
+    /// Send a shard creation broadcast to one peer and wait for its ack.
+    ///
+    /// The peer creates the shard asynchronously and sends the ack as a message
+    /// of its own, which arrives through `handle_shard_creation_ack`.
+    async fn send_creation_broadcast(
+        &self,
+        peer: NodeId,
+        peer_addr: SocketAddr,
+        request_id: u64,
+        msg: Message,
+        timeout: Duration,
+    ) -> Result<ShardCreationAck> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.pending_creation_acks.lock().insert(request_id, tx);
+
+        let result = async {
+            self.shard_forwarder
+                .send_raw_message(peer, peer_addr, msg)
+                .await?;
+            match tokio::time::timeout(timeout, rx).await {
+                Ok(Ok(ack)) => Ok(ack),
+                Ok(Err(_)) => Err(Error::Cancelled),
+                Err(_) => Err(Error::Timeout),
+            }
+        }
+        .await;
+
+        self.pending_creation_acks.lock().remove(&request_id);
+        result
+    }
+
+    /// Handle an ack for a shard creation broadcast this node sent.
+    pub fn handle_shard_creation_ack(&self, ack: ShardCreationAck) {
+        if let Some(tx) = self.pending_creation_acks.lock().remove(&ack.request_id) {
+            let _ = tx.send(ack);
+        }
+    }
+
     /// Handle incoming shard removal broadcast from another node.
     ///
     /// IMPORTANT: This handler is idempotent - safe to call multiple times.
@@ -3481,6 +3617,13 @@ impl MultiRaftCoordinator {
         broadcast: crate::network::rpc::ShardRemovalBroadcast,
     ) -> Result<crate::network::rpc::ShardRemovalAck> {
         use crate::network::rpc::ShardRemovalAck;
+
+        let _topology_guard = self.topology_lock.lock().await;
+        let is_next_change = self.sync_missed_changes(broadcast.new_epoch).await;
+
+        // The shard is going away even if the slots are up to date already. Removed
+        // shards never come back.
+        self.mark_shard_removing(broadcast.shard_id);
 
         // Epoch protection: reject stale broadcasts
         let current_epoch = self.get_slot_table_epoch();
@@ -3497,6 +3640,13 @@ impl MultiRaftCoordinator {
                 current_epoch,
             ));
         }
+        if !is_next_change {
+            return Ok(ShardRemovalAck::error(
+                broadcast.request_id,
+                current_epoch,
+                MISSED_CHANGE,
+            ));
+        }
 
         tracing::info!(
             node_id = self.node_id,
@@ -3508,6 +3658,8 @@ impl MultiRaftCoordinator {
         );
 
         // Update slot table with reassignments
+        let migrator = self.slot_migrator();
+        let _paused = pause_steps(&migrator).await;
         if let Some(slot_table) = self.slot_table.read().as_ref() {
             // Build a reassignment structure
             let mut reassignment = super::slot_table::SlotReassignment::new(
@@ -3521,28 +3673,12 @@ impl MultiRaftCoordinator {
 
             // Apply the reassignment
             slot_table.apply_reassignment(&reassignment);
-        }
 
-        // Mark shard as Removing in router (if we have it locally)
-        if let Some(shard) = self.router.get_shard(broadcast.shard_id) {
-            shard.set_state(ShardState::Removing);
-            tracing::info!(
-                node_id = self.node_id,
-                shard_id = broadcast.shard_id,
-                "Marked shard as Removing from broadcast"
-            );
+            // Replace the migrations that the change has made obsolete
+            if let Some(migrator) = &migrator {
+                migrator.sync_from_slot_table();
+            }
         }
-
-        // Note: We do NOT call control_plane.remove_shard() here because:
-        // 1. The originating node already computed and applied slot reassignments
-        // 2. We just applied those same reassignments via apply_reassignment above
-        // 3. Calling remove_shard() would try to redistribute slots AGAIN, causing conflicts
-        // The control plane on this node will be updated via migrations completing.
-        //
-        // Note: We also don't need to register migrations here because:
-        // - apply_reassignment() above marks slots as Migrating in the slot table
-        // - sync_from_slot_table() in the migration loop will pick these up and register them
-        // - Registering here could cause conflicts with existing migration records
 
         let new_epoch = self.get_slot_table_epoch();
         tracing::info!(
@@ -3553,6 +3689,74 @@ impl MultiRaftCoordinator {
         );
 
         Ok(ShardRemovalAck::success(broadcast.request_id, new_epoch))
+    }
+
+    /// Record that another node has started to remove a shard.
+    fn mark_shard_removing(&self, shard_id: ShardId) {
+        // Mark shard as Removing in router (if we have it locally)
+        if let Some(shard) = self.router.get_shard(shard_id) {
+            shard.set_state(ShardState::Removing);
+            tracing::info!(
+                node_id = self.node_id,
+                shard_id,
+                "Marked shard as Removing from broadcast"
+            );
+        }
+
+        // Note: We do NOT call control_plane.remove_shard() here because the
+        // originating node already computed the slot reassignments, and calling it
+        // would redistribute the slots again. Just record that the shard is
+        // draining, so that it is garbage collected here as well.
+        if let Some(control_plane) = self.slot_control_plane.read().as_ref() {
+            control_plane.mark_draining(shard_id);
+        }
+    }
+
+    /// Get the right to make the next topology change on this node.
+    ///
+    /// Hold the returned guard until the slot table is changed.
+    async fn begin_topology_change(
+        &self,
+        epochs: Option<&dyn TopologyEpochs>,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        let Some(epochs) = epochs else {
+            return Ok(self.topology_lock.lock().await);
+        };
+        loop {
+            // Not under the lock: changes of other nodes have to come in meanwhile
+            let epoch = epochs.claim_next(self).await?;
+            let guard = self.topology_lock.lock().await;
+            self.sync_missed_changes(epoch).await;
+            if self.get_slot_table_epoch() < epoch {
+                if let Some(slot_table) = self.slot_table.read().as_ref() {
+                    slot_table.advance_epoch_to(epoch - 1);
+                }
+                return Ok(guard);
+            }
+            // Another node did not wait for this change any longer
+        }
+    }
+
+    /// Catch up on topology changes this node has not heard of, given the epoch of
+    /// one it just received.
+    ///
+    /// Returns false if that did not work. The received change must not be applied
+    /// then: with its epoch this node would look up to date, so it would never ask for
+    /// the missed one again and send clients to the wrong shards for good.
+    async fn sync_missed_changes(&self, received_epoch: u64) -> bool {
+        let current_epoch = self.get_slot_table_epoch();
+        if !self.is_slot_routing_enabled() || received_epoch <= current_epoch + 1 {
+            return true;
+        }
+        tracing::info!(
+            node_id = self.node_id,
+            current_epoch,
+            received_epoch,
+            "Missed topology changes, syncing from peers"
+        );
+        // The received change is applied separately
+        self.sync_with_newest_peer(received_epoch - 1).await;
+        received_epoch <= self.get_slot_table_epoch() + 1
     }
 
     /// Broadcast shard removal to all peers.
@@ -3660,9 +3864,30 @@ impl MultiRaftCoordinator {
     ///
     /// Returns the current topology state so the requesting node can catch up.
     pub fn handle_get_topology(&self, request: GetTopologyRequest) -> TopologyResponse {
-        let current_epoch = self.get_slot_table_epoch();
-        let shard_ids = self.get_all_shard_ids();
-        let slot_assignments = self.get_all_slot_assignments();
+        use super::slot_control_plane::ShardState;
+
+        // Epoch and assignments have to come from the same snapshot. Read the shards
+        // afterwards: every shard a slot points to is registered by then.
+        let snapshot = self.slot_table_snapshot();
+        let current_epoch = snapshot.as_ref().map_or(0, |s| s.epoch.value());
+        let slots = snapshot.map_or_else(Vec::new, |s| s.slots);
+
+        // The router also has shards that are removed or not added yet
+        let mut shard_ids = Vec::new();
+        let mut draining_shard_ids = Vec::new();
+        match self.slot_control_plane().map(|cp| cp.shard_info()) {
+            Some(shards) => {
+                for shard in shards {
+                    match shard.state {
+                        ShardState::Active => {}
+                        ShardState::Draining { .. } => draining_shard_ids.push(shard.shard_id),
+                        ShardState::Tombstone { .. } => continue,
+                    }
+                    shard_ids.push(shard.shard_id);
+                }
+            }
+            None => shard_ids = self.get_all_shard_ids(),
+        }
 
         tracing::debug!(
             node_id = self.node_id,
@@ -3672,12 +3897,26 @@ impl MultiRaftCoordinator {
             "Responding to topology request"
         );
 
-        TopologyResponse::new(
-            request.request_id,
+        TopologyResponse {
+            request_id: request.request_id,
             current_epoch,
             shard_ids,
-            slot_assignments,
-        )
+            slot_assignments: (0..).zip(slots.iter().map(|slot| slot.owner)).collect(),
+            migrating_slots: (0..)
+                .zip(&slots)
+                .filter_map(|(slot_id, slot)| match slot.state {
+                    SlotState::Migrating {
+                        from, started_at, ..
+                    } => Some(MigratingSlot {
+                        slot_id,
+                        from,
+                        started_at,
+                    }),
+                    _ => None,
+                })
+                .collect(),
+            draining_shard_ids,
+        }
     }
 
     /// Handle a GetShardInfo request (for dashboard cluster comparison).
@@ -3787,21 +4026,6 @@ impl MultiRaftCoordinator {
         SlotScanResponse::success(request.request_id, keys_vec, next_cursor_vec)
     }
 
-    /// Handle a SlotScanResponse from another node.
-    ///
-    /// This completes a pending remote slot scan request.
-    pub fn handle_slot_scan_response(&self, response: SlotScanResponse) {
-        if let Some(sender) = self.pending_slot_scans.write().remove(&response.request_id) {
-            let _ = sender.send(Ok(response));
-        } else {
-            tracing::warn!(
-                node_id = self.node_id,
-                request_id = response.request_id,
-                "Received SlotScanResponse for unknown request"
-            );
-        }
-    }
-
     /// Send a remote slot scan request and wait for the response.
     ///
     /// This is used during slot migration when the source shard is on a remote node.
@@ -3813,203 +4037,233 @@ impl MultiRaftCoordinator {
         cursor: Option<&[u8]>,
         limit: usize,
     ) -> Result<(Vec<Vec<u8>>, Option<Vec<u8>>)> {
-        // Get the node router
-        let router = self.node_router.read().clone().ok_or_else(|| {
-            Error::Config("Node router not configured for remote slot scanning".into())
-        })?;
-
-        let request_id = self.next_request_id();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-
-        // Register the pending request
-        self.pending_slot_scans.write().insert(request_id, tx);
-
-        // Create and send the request
-        let request = SlotScanRequest::new(
-            request_id,
-            shard_id,
-            slot_id as u32,
-            cursor.map(|c| c.to_vec()),
-            limit,
-        );
-
-        tracing::debug!(
-            request_id,
+        Self::scan_remote_slot(
+            &self.shard_forwarder,
+            target_node,
             shard_id,
             slot_id,
-            target_node,
-            "Sending SlotScanRequest"
-        );
+            cursor.map(|c| c.to_vec()),
+            limit,
+        )
+        .await
+    }
 
-        if let Err(e) = router
-            .send_message(target_node, Message::SlotScanRequest(request))
-            .await
-        {
-            self.pending_slot_scans.write().remove(&request_id);
-            return Err(e);
-        }
+    /// Scan a slot on another node.
+    ///
+    /// The peer answers on the connection that carried the request. The shared
+    /// peer connections are write-only, so this uses a request-response one.
+    async fn scan_remote_slot(
+        shard_forwarder: &ShardForwarder,
+        target_node: NodeId,
+        shard_id: ShardId,
+        slot_id: SlotId,
+        cursor: Option<Vec<u8>>,
+        limit: usize,
+    ) -> Result<(Vec<Vec<u8>>, Option<Vec<u8>>)> {
+        let target_addr = shard_forwarder
+            .get_node_address(target_node)
+            .ok_or_else(|| Error::Config(format!("No address known for node {}", target_node)))?;
 
-        // Wait for response with timeout
-        let timeout = tokio::time::timeout(Duration::from_secs(30), rx).await;
+        // One request per connection at a time, so the request ID is not needed
+        // to match the response.
+        let request = SlotScanRequest::new(0, shard_id, u32::from(slot_id), cursor, limit);
+        let response = shard_forwarder
+            .send_raw_message_with_response(
+                target_node,
+                target_addr,
+                Message::SlotScanRequest(request),
+            )
+            .await?;
 
-        match timeout {
-            Ok(Ok(Ok(response))) => {
-                if response.success {
-                    tracing::debug!(
-                        request_id,
-                        keys_found = response.keys.len(),
-                        "SlotScanRequest completed"
-                    );
-                    Ok((response.keys, response.next_cursor))
-                } else {
-                    Err(Error::RemoteError(
-                        response
-                            .error
-                            .unwrap_or_else(|| "Remote scan failed".into()),
-                    ))
-                }
+        match response {
+            Message::SlotScanResponse(response) if response.success => {
+                Ok((response.keys, response.next_cursor))
             }
-            Ok(Ok(Err(e))) => Err(e),
-            Ok(Err(_)) => {
-                self.pending_slot_scans.write().remove(&request_id);
-                Err(Error::Internal("Slot scan request cancelled".into()))
-            }
-            Err(_) => {
-                self.pending_slot_scans.write().remove(&request_id);
-                Err(Error::Timeout)
-            }
+            Message::SlotScanResponse(response) => Err(Error::RemoteError(
+                response
+                    .error
+                    .unwrap_or_else(|| "Remote scan failed".into()),
+            )),
+            _ => Err(Error::Internal(
+                "Unexpected response to slot scan request".into(),
+            )),
         }
     }
 
-    /// Get the pending slot scans map (for accessor integration).
-    pub fn pending_slot_scans(
-        &self,
-    ) -> Arc<
-        parking_lot::RwLock<HashMap<u64, tokio::sync::oneshot::Sender<Result<SlotScanResponse>>>>,
-    > {
-        self.pending_slot_scans.clone()
+    /// Regularly catch up on topology changes whose broadcast did not arrive.
+    ///
+    /// Runs until the coordinator is shut down or dropped. Does nothing if it is
+    /// running already.
+    pub async fn run_topology_sync(coordinator: Weak<Self>) {
+        let is_first = coordinator
+            .upgrade()
+            .is_some_and(|c| !c.topology_sync_started.swap(true, Ordering::SeqCst));
+        if !is_first {
+            return;
+        }
+
+        loop {
+            tokio::time::sleep(TOPOLOGY_SYNC_INTERVAL).await;
+            let Some(coordinator) = coordinator.upgrade() else {
+                break;
+            };
+            if !coordinator.is_running() {
+                break;
+            }
+            let _topology_guard = coordinator.topology_lock.lock().await;
+            if let Err(e) = coordinator.sync_cluster_state().await {
+                tracing::debug!(error = %e, "Failed to sync cluster state");
+            }
+        }
     }
 
     /// Synchronize cluster state on startup or when detecting epoch mismatch.
     ///
-    /// This pulls the latest topology from a peer node to catch up on any
-    /// shard creation broadcasts that were missed.
+    /// This pulls the latest topology from the peers to catch up on any topology
+    /// changes that were missed.
     pub async fn sync_cluster_state(&self) -> Result<()> {
-        let current_epoch = self.get_slot_table_epoch();
-        let peers = self.get_known_peers();
+        self.sync_with_newest_peer(u64::MAX).await;
+        Ok(())
+    }
 
-        if peers.is_empty() {
-            tracing::debug!(
-                node_id = self.node_id,
-                "No peers available for cluster state sync"
-            );
-            return Ok(());
+    /// Take over the topology of the peer that has seen the most changes, or of the
+    /// first one found that has reached `sufficient_epoch`.
+    async fn sync_with_newest_peer(&self, sufficient_epoch: u64) {
+        let current_epoch = self.get_slot_table_epoch();
+        let mut requests: FuturesUnordered<_> = self
+            .get_known_peers()
+            .into_iter()
+            .map(|peer_id| async move {
+                let response = self.request_topology(peer_id, current_epoch).await;
+                (peer_id, response)
+            })
+            .collect();
+
+        let mut newest: Option<(NodeId, TopologyResponse)> = None;
+        while let Some((peer_id, response)) = requests.next().await {
+            let response = match response {
+                Ok(response) => response,
+                Err(e) => {
+                    tracing::warn!(peer = peer_id, error = %e, "Failed to get topology from peer");
+                    continue;
+                }
+            };
+            let is_sufficient = response.current_epoch >= sufficient_epoch;
+            if newest.as_ref().map_or(true, |(_, best)| {
+                response.current_epoch > best.current_epoch
+            }) {
+                newest = Some((peer_id, response));
+            }
+            if is_sufficient {
+                break;
+            }
         }
 
-        for peer_id in peers {
-            let request =
-                GetTopologyRequest::new(self.next_request_id(), self.node_id, current_epoch);
+        match newest {
+            // The epoch may have changed while the peers were asked
+            Some((peer_id, topology)) if topology.current_epoch > self.get_slot_table_epoch() => {
+                self.adopt_topology(peer_id, topology).await;
+            }
+            _ => tracing::debug!(
+                node_id = self.node_id,
+                "Cluster state sync complete (no updates needed or available)"
+            ),
+        }
+    }
 
-            // Send topology request to peer
-            if let Some(peer_addr) = self.get_node_address(peer_id) {
-                let msg = crate::network::rpc::Message::GetTopology(request);
+    /// Ask a peer for its topology.
+    async fn request_topology(
+        &self,
+        peer_id: NodeId,
+        current_epoch: u64,
+    ) -> Result<TopologyResponse> {
+        let peer_addr = self
+            .get_node_address(peer_id)
+            .ok_or_else(|| Error::Config(format!("No address known for node {}", peer_id)))?;
+        let request = GetTopologyRequest::new(self.next_request_id(), self.node_id, current_epoch);
+        let response = self
+            .shard_forwarder
+            .send_raw_message_with_response(peer_id, peer_addr, Message::GetTopology(request))
+            .await?;
+        match response {
+            Message::TopologyResponse(response) => Ok(response),
+            _ => Err(Error::Internal(
+                "Unexpected response to topology request".into(),
+            )),
+        }
+    }
 
-                match self
-                    .shard_forwarder
-                    .send_raw_message_with_response(peer_id, peer_addr, msg)
-                    .await
-                {
-                    Ok(crate::network::rpc::Message::TopologyResponse(response)) => {
-                        // Re-check epoch under consideration of potential concurrent updates
-                        let local_epoch = self.get_slot_table_epoch();
-                        if response.current_epoch > local_epoch {
-                            tracing::info!(
-                                node_id = self.node_id,
-                                peer = peer_id,
-                                peer_epoch = response.current_epoch,
-                                local_epoch,
-                                shards = response.shard_ids.len(),
-                                "Catching up from peer with newer epoch"
-                            );
+    /// Take over the topology of a peer that has seen more changes than this node.
+    async fn adopt_topology(&self, peer_id: NodeId, topology: TopologyResponse) {
+        tracing::info!(
+            node_id = self.node_id,
+            peer = peer_id,
+            peer_epoch = topology.current_epoch,
+            local_epoch = self.get_slot_table_epoch(),
+            shards = topology.shard_ids.len(),
+            "Catching up from peer with newer epoch"
+        );
 
-                            // Create any missing shards
-                            for &shard_id in &response.shard_ids {
-                                if self.router.get_shard(shard_id).is_none() {
-                                    if let Err(e) = self.create_shard(shard_id).await {
-                                        if !matches!(e, Error::ShardAlreadyExists(_)) {
-                                            tracing::warn!(
-                                                shard_id,
-                                                error = %e,
-                                                "Failed to create shard during sync"
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Apply slot assignments if we have a slot table
-                            if let Some(slot_table) = self.slot_table.read().as_ref() {
-                                // Build reassignment from the response
-                                let mut moves = Vec::new();
-                                for (slot_id, new_owner) in &response.slot_assignments {
-                                    let current_owner = slot_table.slot_owner(*slot_id);
-                                    if current_owner != *new_owner {
-                                        moves.push((*slot_id, current_owner, *new_owner));
-                                    }
-                                }
-
-                                if !moves.is_empty() {
-                                    // Group by target shard and apply
-                                    let mut by_target: HashMap<ShardId, Vec<SlotId>> =
-                                        HashMap::new();
-                                    for (slot_id, _from, to) in &moves {
-                                        by_target.entry(*to).or_default().push(*slot_id);
-                                    }
-
-                                    for (target, slots) in by_target {
-                                        let reassignment =
-                                            slot_table.reassign_slots(&slots, target);
-
-                                        // Register migrations
-                                        if let Some(migrator) = self.slot_migrator.read().as_ref() {
-                                            migrator
-                                                .register_from_reassignment(&reassignment.moves);
-                                        }
-                                    }
-
-                                    tracing::info!(
-                                        node_id = self.node_id,
-                                        slots_updated = moves.len(),
-                                        "Applied topology updates from sync"
-                                    );
-                                }
-                            }
-
-                            return Ok(());
-                        }
-                    }
-                    Ok(other) => {
-                        tracing::warn!(
-                            peer = peer_id,
-                            msg_type = ?other,
-                            "Unexpected response to topology request"
-                        );
-                        continue;
-                    }
-                    Err(e) => {
-                        tracing::warn!(peer = peer_id, error = %e, "Failed to get topology from peer");
-                        continue;
+        // Create any missing shards
+        for &shard_id in &topology.shard_ids {
+            if self.router.get_shard(shard_id).is_none() {
+                if let Err(e) = self.create_shard(shard_id).await {
+                    if !matches!(e, Error::ShardAlreadyExists(_)) {
+                        tracing::warn!(shard_id, error = %e, "Failed to create shard during sync");
                     }
                 }
             }
         }
 
-        tracing::debug!(
+        // Register the peer's shards so they can be removed later. Do it before a slot
+        // points to them, see `handle_get_topology`.
+        if let Some(control_plane) = self.slot_control_plane() {
+            for &shard_id in &topology.shard_ids {
+                let slots = topology.slot_assignments.iter();
+                let slot_count = slots.filter(|(_, owner)| *owner == shard_id).count();
+                control_plane.register_remote_shard(shard_id, slot_count);
+            }
+        }
+
+        // Take over the peer's epoch as well. Counting up a local one could overtake
+        // the cluster and make this node reject later broadcasts as stale.
+        let Some(slot_table) = self.slot_table() else {
+            return;
+        };
+        let migrator = self.slot_migrator();
+        let _paused = pause_steps(&migrator).await;
+        let migrations = slot_table.adopt(
+            Epoch::new(topology.current_epoch),
+            &topology.slot_assignments,
+            &topology.migrating_slots,
+        );
+        if let Some(migrator) = &migrator {
+            for migrating in &topology.migrating_slots {
+                // The Raft log of the owner can hold the completion of an earlier
+                // migration that this node has not seen
+                let owner = slot_table.slot_owner(migrating.slot_id);
+                migrator.note_completion(migrating.slot_id, owner, migrating.started_at);
+            }
+            migrator.register_from_reassignment(&migrations);
+            // End the migrations that were completed elsewhere
+            migrator.sync_from_slot_table();
+        }
+        tracing::info!(
             node_id = self.node_id,
-            "Cluster state sync complete (no updates needed or available)"
+            migrations = migrations.len(),
+            "Applied topology updates from sync"
         );
 
-        Ok(())
+        // The peer has seen every change this node has, so a shard it does not know
+        // was removed. As an active one it would be given slots again.
+        let shards = self.slot_control_plane().map(|cp| cp.shard_info());
+        for shard in shards.unwrap_or_default() {
+            let is_removed = !topology.shard_ids.contains(&shard.shard_id)
+                || topology.draining_shard_ids.contains(&shard.shard_id);
+            if shard.state.is_active() && is_removed {
+                self.mark_shard_removing(shard.shard_id);
+            }
+        }
     }
 
     // ==================== End Shard Coordination Broadcast ====================
@@ -4075,6 +4329,24 @@ impl MultiRaftBuilder {
     /// Set the default TTL.
     pub fn default_ttl(mut self, ttl: Duration) -> Self {
         self.config.default_ttl = Some(ttl);
+        self
+    }
+
+    /// Set the default time-to-idle.
+    pub fn default_tti(mut self, tti: Duration) -> Self {
+        self.config.default_tti = Some(tti);
+        self
+    }
+
+    /// Set the Raft configuration for per-shard Raft groups.
+    pub fn shard_raft_config(mut self, config: ShardRaftConfig) -> Self {
+        self.config.shard_raft_config = config;
+        self
+    }
+
+    /// Set how long shard leader updates are batched before broadcasting.
+    pub fn leader_broadcast_debounce(mut self, debounce: Duration) -> Self {
+        self.config.leader_broadcast_debounce = debounce;
         self
     }
 
@@ -4174,10 +4446,14 @@ impl MultiRaftBuilder {
 // MultiRaftShardController - Real ShardRaftController implementation
 // ============================================================================
 
-/// A ShardRaftController implementation that works with the MultiRaftCoordinator.
+/// How long to wait for a membership change or leader transfer to take effect.
+const MEMBERSHIP_CHANGE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A ShardRaftController that changes the membership of the shards' Raft groups.
 ///
-/// This controller interfaces with the actual shard Raft groups to perform
-/// membership changes during migrations.
+/// It needs per-shard Raft. Run a migration on the node that leads the shard,
+/// because only the leader knows the progress of a learner. The target node must
+/// host the shard already, which it does if it was started with the same shards.
 #[derive(Debug)]
 pub struct MultiRaftShardController {
     /// Reference to the coordinator.
@@ -4189,6 +4465,44 @@ impl MultiRaftShardController {
     pub fn new(coordinator: Arc<MultiRaftCoordinator>) -> Self {
         Self { coordinator }
     }
+
+    /// Get the Raft group of a shard.
+    fn raft_group(&self, shard_id: ShardId) -> Result<Arc<RaftNode>> {
+        let shard = self
+            .coordinator
+            .get_shard(shard_id)
+            .ok_or(Error::ShardNotFound(shard_id))?;
+        let shard_raft = shard.raft_node().ok_or_else(|| {
+            Error::Config("Changing shard replicas needs per-shard Raft".to_string())
+        })?;
+        Ok(shard_raft.raft_node().clone())
+    }
+
+    /// Change the membership of a shard's Raft group and record the result.
+    async fn change_membership(
+        &self,
+        shard_id: ShardId,
+        change_type: ConfChangeType,
+        node_id: NodeId,
+        node_addr: Option<SocketAddr>,
+    ) -> Result<()> {
+        let raft = self.raft_group(shard_id)?;
+        raft.change_membership(change_type, node_id, node_addr, MEMBERSHIP_CHANGE_TIMEOUT)
+            .await?;
+
+        if let Some(shard) = self.coordinator.get_shard(shard_id) {
+            if change_type == ConfChangeType::RemoveNode {
+                shard.remove_member(node_id);
+            } else {
+                shard.add_member(node_id);
+            }
+        }
+        self.coordinator
+            .shard_registry()
+            .set_replicas(shard_id, raft.voters());
+        tracing::info!(shard_id, node_id, ?change_type, "Changed shard Raft group");
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
@@ -4197,198 +4511,326 @@ impl ShardRaftController for MultiRaftShardController {
         &self,
         shard_id: ShardId,
         node_id: NodeId,
-        _node_addr: SocketAddr,
+        node_addr: SocketAddr,
     ) -> Result<()> {
-        let shard = self
-            .coordinator
-            .get_shard(shard_id)
-            .ok_or(Error::ShardNotFound(shard_id))?;
+        let raft = self.raft_group(shard_id)?;
+        if raft.voters().contains(&node_id) {
+            // Adding it as a learner would take its vote away
+            return Err(Error::Internal(format!(
+                "Node {} is already a voter of shard {}",
+                node_id, shard_id
+            )));
+        }
 
-        // Add the node as a member (learner)
-        shard.add_member(node_id);
-
-        tracing::info!(shard_id, node_id, "Added learner to shard Raft group");
-
-        Ok(())
+        raft.transport().add_peer(node_id, node_addr).await;
+        self.change_membership(
+            shard_id,
+            ConfChangeType::AddLearnerNode,
+            node_id,
+            Some(node_addr),
+        )
+        .await
     }
 
     async fn promote_to_voter(&self, shard_id: ShardId, node_id: NodeId) -> Result<()> {
-        let shard = self
-            .coordinator
-            .get_shard(shard_id)
-            .ok_or(Error::ShardNotFound(shard_id))?;
-
-        // Verify the node is already a member
-        if !shard.members().contains(&node_id) {
+        if !self.is_learner(shard_id, node_id).await? && !self.is_voter(shard_id, node_id).await? {
             return Err(Error::Internal(format!(
                 "Node {} is not a member of shard {}",
                 node_id, shard_id
             )));
         }
-
-        tracing::info!(
-            shard_id,
-            node_id,
-            "Promoted learner to voter in shard Raft group"
-        );
-
-        // Update registry
-        let mut replicas = self.coordinator.shard_registry().get_replicas(shard_id);
-        if !replicas.contains(&node_id) {
-            replicas.push(node_id);
-            self.coordinator
-                .shard_registry()
-                .set_replicas(shard_id, replicas);
-        }
-
-        Ok(())
+        let node_addr = self.coordinator.get_node_address(node_id);
+        self.change_membership(shard_id, ConfChangeType::AddNode, node_id, node_addr)
+            .await
     }
 
     async fn remove_node(&self, shard_id: ShardId, node_id: NodeId) -> Result<()> {
-        let shard = self
-            .coordinator
-            .get_shard(shard_id)
-            .ok_or(Error::ShardNotFound(shard_id))?;
-
-        shard.remove_member(node_id);
-
-        tracing::info!(shard_id, node_id, "Removed node from shard Raft group");
-
-        // Update registry
-        let mut replicas = self.coordinator.shard_registry().get_replicas(shard_id);
-        replicas.retain(|&id| id != node_id);
-        self.coordinator
-            .shard_registry()
-            .set_replicas(shard_id, replicas);
-
-        Ok(())
+        self.change_membership(shard_id, ConfChangeType::RemoveNode, node_id, None)
+            .await
     }
 
     async fn transfer_leader(&self, shard_id: ShardId, to_node: NodeId) -> Result<()> {
-        let shard = self
-            .coordinator
-            .get_shard(shard_id)
-            .ok_or(Error::ShardNotFound(shard_id))?;
-
-        // Set the new leader
-        shard.set_leader(Some(to_node));
-
-        // Update coordinator's leader tracking
+        self.raft_group(shard_id)?
+            .transfer_leadership(to_node, MEMBERSHIP_CHANGE_TIMEOUT)
+            .await?;
         self.coordinator.set_shard_leader(shard_id, to_node);
-
-        tracing::info!(shard_id, to_node, "Transferred leadership");
-
+        tracing::info!(shard_id, to_node, "Transferred shard leadership");
         Ok(())
     }
 
     async fn get_leader(&self, shard_id: ShardId) -> Result<Option<NodeId>> {
-        let shard = self
-            .coordinator
-            .get_shard(shard_id)
-            .ok_or(Error::ShardNotFound(shard_id))?;
-
-        Ok(shard.leader())
+        Ok(self.raft_group(shard_id)?.leader_id())
     }
 
     async fn get_learner_progress(
         &self,
         shard_id: ShardId,
-        _learner_id: NodeId,
+        learner_id: NodeId,
     ) -> Result<(u64, u64, bool)> {
-        let shard = self
-            .coordinator
-            .get_shard(shard_id)
-            .ok_or(Error::ShardNotFound(shard_id))?;
-
-        // Return (learner_match_index, leader_commit_index, snapshot_applied)
-        // In a real implementation, this would query the actual Raft state
-        let commit_index = shard.commit_index();
-        let applied_index = shard.applied_index();
-
-        // Assume learner has caught up (for now, until real Raft integration)
-        Ok((applied_index, commit_index, true))
+        let raft = self.raft_group(shard_id)?;
+        let matched = raft.matched_index(learner_id).ok_or(RaftError::NotLeader {
+            leader: raft.leader_id(),
+        })?;
+        // The learner has nothing in common with the leader's log until it has
+        // received the first entries or a snapshot
+        Ok((matched, raft.commit_index(), matched > 0))
     }
 
     async fn get_commit_index(&self, shard_id: ShardId) -> Result<u64> {
-        let shard = self
-            .coordinator
-            .get_shard(shard_id)
-            .ok_or(Error::ShardNotFound(shard_id))?;
-
-        Ok(shard.commit_index())
+        Ok(self.raft_group(shard_id)?.commit_index())
     }
 
     async fn is_voter(&self, shard_id: ShardId, node_id: NodeId) -> Result<bool> {
-        let replicas = self.coordinator.shard_registry().get_replicas(shard_id);
-        Ok(replicas.contains(&node_id))
+        Ok(self.raft_group(shard_id)?.voters().contains(&node_id))
     }
 
     async fn is_learner(&self, shard_id: ShardId, node_id: NodeId) -> Result<bool> {
-        let shard = self
-            .coordinator
-            .get_shard(shard_id)
-            .ok_or(Error::ShardNotFound(shard_id))?;
-
-        let is_member = shard.members().contains(&node_id);
-        let is_voter = self.is_voter(shard_id, node_id).await?;
-
-        // Learner is a member but not a voter
-        Ok(is_member && !is_voter)
+        Ok(self.raft_group(shard_id)?.learners().contains(&node_id))
     }
 
     async fn get_voters(&self, shard_id: ShardId) -> Result<Vec<NodeId>> {
-        Ok(self.coordinator.shard_registry().get_replicas(shard_id))
+        Ok(self.raft_group(shard_id)?.voters())
     }
 
     async fn get_learners(&self, shard_id: ShardId) -> Result<Vec<NodeId>> {
-        let shard = self
-            .coordinator
-            .get_shard(shard_id)
-            .ok_or(Error::ShardNotFound(shard_id))?;
-
-        let members = shard.members();
-        let voters = self.get_voters(shard_id).await?;
-
-        // Learners are members that are not voters
-        Ok(members
-            .into_iter()
-            .filter(|m| !voters.contains(m))
-            .collect())
+        Ok(self.raft_group(shard_id)?.learners())
     }
 
     fn list_shards_with_learners(&self) -> Result<Vec<(ShardId, Vec<NodeId>)>> {
-        let mut result = Vec::new();
-
-        for shard_id in 0..self.coordinator.config().num_shards as ShardId {
-            if let Some(shard) = self.coordinator.get_shard(shard_id) {
-                let members = shard.members();
-                // Approximate voters as replicas from registry
-                let replicas = self.coordinator.shard_registry().get_replicas(shard_id);
-                let learners: Vec<NodeId> = members
-                    .into_iter()
-                    .filter(|m| !replicas.contains(m))
-                    .collect();
-
-                if !learners.is_empty() {
-                    result.push((shard_id, learners));
-                }
-            }
-        }
-
-        Ok(result)
+        let Some(manager) = self.coordinator.shard_raft_manager() else {
+            return Ok(Vec::new());
+        };
+        Ok(manager
+            .all_shards()
+            .iter()
+            .map(|shard| (shard.shard_id(), shard.raft_node().learners()))
+            .filter(|(_, learners)| !learners.is_empty())
+            .collect())
     }
 
     fn remove_learner(&self, shard_id: ShardId, node_id: NodeId) -> Result<()> {
+        let raft = self.raft_group(shard_id)?;
+        if raft.voters().contains(&node_id) {
+            return Err(Error::Internal(format!(
+                "Node {} is a voter of shard {}, not a learner",
+                node_id, shard_id
+            )));
+        }
+        raft.submit_conf_change(ConfChangeType::RemoveNode, node_id, None)?;
+        if let Some(shard) = self.coordinator.get_shard(shard_id) {
+            shard.remove_member(node_id);
+        }
+        tracing::info!(shard_id, node_id, "Removing learner from shard Raft group");
+        Ok(())
+    }
+}
+
+// ============================================================================
+// Shard data transfer between nodes
+// ============================================================================
+
+impl MultiRaftCoordinator {
+    /// Read a batch of a local shard's entries in key order.
+    ///
+    /// Returns the entries and whether they are the last ones. An entry larger
+    /// than `max_bytes` is returned alone, so that a transfer always advances.
+    fn read_shard_batch(
+        &self,
+        shard_id: ShardId,
+        last_key: Option<&[u8]>,
+        batch_size: usize,
+        max_bytes: usize,
+    ) -> Result<(Vec<TransferEntry>, bool)> {
         let shard = self
-            .coordinator
+            .router
             .get_shard(shard_id)
             .ok_or(Error::ShardNotFound(shard_id))?;
 
-        shard.remove_member(node_id);
+        let mut remaining = shard.storage().collect_entries_with_expiration();
+        remaining.retain(|(key, _, _)| last_key.map_or(true, |last| key.as_ref() > last));
+        remaining.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
-        tracing::info!(shard_id, node_id, "Removed learner from shard Raft group");
+        let total = remaining.len();
+        let mut bytes = 0;
+        let entries: Vec<TransferEntry> = remaining
+            .into_iter()
+            .take(batch_size)
+            .enumerate()
+            .take_while(|(i, (key, value, _))| {
+                bytes += key.len() + value.len();
+                *i == 0 || bytes <= max_bytes
+            })
+            .map(|(_, (key, value, expires_at_ms))| match expires_at_ms {
+                Some(ms) => {
+                    TransferEntry::with_expiration(key, value, ms.saturating_mul(1_000_000))
+                }
+                None => TransferEntry::new(key, value),
+            })
+            .collect();
+        let is_final = entries.len() == total;
+        Ok((entries, is_final))
+    }
 
-        Ok(())
+    /// Set the proposer for migration commands and answer proposals that other
+    /// nodes forward to it.
+    ///
+    /// Call this after enabling orchestration.
+    pub fn set_rpc_migration_proposer(&self, proposer: Arc<RpcMigrationRaftProposer>) {
+        *self.rpc_migration_proposer.write() = Some(proposer.clone());
+        self.set_migration_raft_proposer(proposer);
+    }
+
+    /// Handle a migration message from another node.
+    ///
+    /// Returns the response for requests that are answered on their connection.
+    pub fn handle_migration_message(
+        &self,
+        msg: Message,
+        transport: &Arc<dyn RaftMessageSender>,
+    ) -> Option<Message> {
+        match msg {
+            Message::MigrationFetchRequest(req) => {
+                let response = match self.read_shard_batch(
+                    req.shard_id,
+                    req.last_key.as_deref(),
+                    req.batch_size,
+                    MAX_BATCH_BYTES,
+                ) {
+                    Ok((entries, is_final)) => MigrationFetchResponse::success(
+                        req.request_id,
+                        entries
+                            .into_iter()
+                            .map(|e| MigrationEntry::new(e.key, e.value, e.expires_at_nanos))
+                            .collect(),
+                        is_final,
+                        0, // Sequence set by caller
+                    ),
+                    Err(e) => MigrationFetchResponse::error(req.request_id, e.to_string()),
+                };
+                Some(Message::MigrationFetchResponse(response))
+            }
+            Message::MigrationShardStatsRequest(req) => {
+                let response = match self.router.get_shard(req.shard_id) {
+                    Some(shard) => MigrationShardStatsResponse::success(
+                        req.request_id,
+                        shard.storage().entry_count(),
+                        shard.storage().weighted_size(),
+                    ),
+                    None => MigrationShardStatsResponse::error(
+                        req.request_id,
+                        Error::ShardNotFound(req.shard_id).to_string(),
+                    ),
+                };
+                Some(Message::MigrationShardStatsResponse(response))
+            }
+            Message::MigrationProposalForward(req) => {
+                let proposer = self.rpc_migration_proposer.read().clone();
+                let transport = transport.clone();
+                tokio::spawn(async move {
+                    let origin_node = req.origin_node;
+                    let response = match proposer {
+                        Some(proposer) => proposer.handle_forward_request(req).await,
+                        None => MigrationProposalForwardResponse::error(
+                            req.request_id,
+                            "No migration proposer set",
+                        ),
+                    };
+                    let response = Message::MigrationProposalForwardResponse(response);
+                    if let Err(e) = transport.send_message(origin_node, response).await {
+                        tracing::warn!(origin_node, error = %e, "Failed to answer forwarded proposal");
+                    }
+                });
+                None
+            }
+            Message::MigrationProposalForwardResponse(response) => {
+                if let Some(proposer) = self.rpc_migration_proposer.read().as_ref() {
+                    proposer.handle_forward_response(response);
+                }
+                None
+            }
+            // Data is always applied by the node that fetched it
+            Message::MigrationApplyRequest(req) => Some(Message::MigrationApplyResponse(
+                MigrationApplyResponse::error(req.request_id, "Fetch the data instead"),
+            )),
+            _ => None,
+        }
+    }
+}
+
+/// Lets an `RpcDataTransporter` on this node read and write its shards.
+#[async_trait::async_trait]
+impl ShardAccessor for MultiRaftCoordinator {
+    async fn fetch_entries(
+        &self,
+        shard_id: ShardId,
+        last_key: Option<&[u8]>,
+        batch_size: usize,
+        max_bytes: usize,
+    ) -> Result<(Vec<TransferEntry>, bool)> {
+        self.read_shard_batch(shard_id, last_key, batch_size, max_bytes)
+    }
+
+    /// Keys the shard already has are kept, because clients may write to it while
+    /// the transfer is running.
+    async fn apply_entries(&self, shard_id: ShardId, entries: Vec<TransferEntry>) -> Result<u64> {
+        let shard = self
+            .router
+            .get_shard(shard_id)
+            .ok_or(Error::ShardNotFound(shard_id))?;
+        let count = entries.len() as u64;
+        for entry in entries {
+            let imported = shard
+                .execute_write(CacheCommand::Import {
+                    key: entry.key,
+                    value: entry.value,
+                    expires_at_ms: entry.expires_at_nanos.map(|nanos| nanos / 1_000_000),
+                })
+                .await;
+            match imported {
+                // The shard has given the slot away and does not need the entry
+                Ok(()) | Err(Error::SlotMoved { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(count)
+    }
+
+    async fn overwrite_entries(
+        &self,
+        shard_id: ShardId,
+        entries: Vec<TransferEntry>,
+    ) -> Result<u64> {
+        let shard = self
+            .router
+            .get_shard(shard_id)
+            .ok_or(Error::ShardNotFound(shard_id))?;
+        let count = entries.len() as u64;
+        for entry in entries {
+            shard
+                .execute_write(CacheCommand::Put {
+                    key: entry.key,
+                    value: entry.value,
+                    expires_at_ms: entry.expires_at_nanos.map(|nanos| nanos / 1_000_000),
+                })
+                .await?;
+        }
+        Ok(count)
+    }
+
+    async fn get_entry_count(&self, shard_id: ShardId) -> Result<u64> {
+        let shard = self
+            .router
+            .get_shard(shard_id)
+            .ok_or(Error::ShardNotFound(shard_id))?;
+        Ok(shard.storage().entry_count())
+    }
+
+    async fn get_size_bytes(&self, shard_id: ShardId) -> Result<u64> {
+        let shard = self
+            .router
+            .get_shard(shard_id)
+            .ok_or(Error::ShardNotFound(shard_id))?;
+        Ok(shard.storage().weighted_size())
     }
 }
 
@@ -4595,5 +5037,412 @@ mod tests {
         // Try to create duplicate shard
         let result = coordinator.create_shard(0).await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_operations_agree_on_the_shard_with_slot_routing() {
+        let coordinator = MultiRaftBuilder::new(1)
+            .num_shards(4)
+            .build_and_init()
+            .await
+            .unwrap();
+        coordinator.enable_slot_routing().await.unwrap();
+
+        // Enough keys that hash and slot routing disagree for some of them
+        for i in 0..50 {
+            let key = format!("key{}", i);
+            coordinator
+                .put_with_ttl(key.clone(), "value", Duration::from_secs(60))
+                .await
+                .unwrap();
+            assert_eq!(
+                coordinator.get(key.as_bytes()).await.unwrap(),
+                Some(Bytes::from("value")),
+                "{} written with a TTL",
+                key
+            );
+
+            coordinator.delete(key.as_bytes()).await.unwrap();
+            assert_eq!(
+                coordinator.get(key.as_bytes()).await.unwrap(),
+                None,
+                "{} deleted",
+                key
+            );
+        }
+        coordinator.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_joining_node_does_not_replace_a_needed_replica() {
+        let coordinator = MultiRaftBuilder::new(1).num_shards(16).build();
+        coordinator.enable_raft_migration();
+        for node_id in [1, 2] {
+            coordinator.add_node_to_placement(node_id);
+        }
+
+        // Three replicas are wanted, so the third node gets one of each shard
+        let addr = "127.0.0.1:9003".parse().unwrap();
+        let planned = coordinator.handle_node_join_with_raft(3, addr).await;
+        assert_eq!(planned.unwrap().len(), 16);
+        for migration in coordinator.active_raft_migrations() {
+            assert_eq!(migration.change.target_node, 3);
+            assert!(!migration.is_transfer(), "a replica would be removed");
+        }
+
+        // The fourth node takes over replicas of others
+        for shard_id in 0..16 {
+            coordinator.cancel_raft_migration(shard_id).unwrap();
+        }
+        let addr = "127.0.0.1:9004".parse().unwrap();
+        let planned = coordinator.handle_node_join_with_raft(4, addr).await;
+        assert!(!planned.unwrap().is_empty());
+        for migration in coordinator.active_raft_migrations() {
+            assert!(migration.is_transfer());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_transferred_entries_only_replace_when_asked() {
+        let coordinator = MultiRaftBuilder::new(1)
+            .num_shards(1)
+            .build_and_init()
+            .await
+            .unwrap();
+        let shard = coordinator.get_shard(0).unwrap();
+        shard.put("k".into(), "client".into()).await.unwrap();
+
+        let entries = |value: &str| vec![TransferEntry::new("k", value)];
+        coordinator.apply_entries(0, entries("copy")).await.unwrap();
+        assert_eq!(shard.get(b"k").await, Some("client".into()));
+
+        coordinator
+            .overwrite_entries(0, entries("newer"))
+            .await
+            .unwrap();
+        assert_eq!(shard.get(b"k").await, Some("newer".into()));
+        coordinator.shutdown().await.unwrap();
+    }
+
+    /// Without per-shard Raft there is no group to agree with on the progress.
+    #[tokio::test]
+    async fn test_slots_migrate_without_shard_raft() {
+        let coordinator = MultiRaftBuilder::new(1)
+            .num_shards(2)
+            .total_slots(16)
+            .build_and_init()
+            .await
+            .unwrap();
+        coordinator.enable_slot_routing().await.unwrap();
+        for i in 0..100 {
+            coordinator.put(format!("k{}", i), "v").await.unwrap();
+        }
+
+        coordinator.start_slot_migration_loop();
+        let added = coordinator.add_shard_dynamic(None).await.unwrap();
+        coordinator.remove_shard_dynamic(0, None).await.unwrap();
+        let slot_table = coordinator.slot_table().unwrap();
+        for _ in 0..200 {
+            if slot_table.slots_remaining_on_shard(0) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        assert_eq!(slot_table.slots_remaining_on_shard(0), 0);
+        let old_shard = coordinator.get_shard(0).unwrap();
+        assert_eq!(old_shard.storage().iter().count(), 0);
+        let new_shard = coordinator.get_shard(added.shard_id).unwrap();
+        assert!(new_shard.storage().iter().count() > 0);
+        for i in 0..100 {
+            let value = coordinator.get(format!("k{}", i).as_bytes()).await.unwrap();
+            assert_eq!(value, Some("v".into()), "k{}", i);
+        }
+        coordinator.shutdown().await.unwrap();
+    }
+
+    // ==================== Topology sync ====================
+
+    /// Answers topology requests for a coordinator.
+    struct TopologyServer(Arc<MultiRaftCoordinator>);
+
+    impl crate::network::MessageHandler for TopologyServer {
+        fn handle(&self, msg: Message) -> Option<Message> {
+            match msg {
+                Message::GetTopology(request) => Some(Message::TopologyResponse(
+                    self.0.handle_get_topology(request),
+                )),
+                _ => None,
+            }
+        }
+    }
+
+    async fn coordinator_with_slots(node_id: NodeId) -> Arc<MultiRaftCoordinator> {
+        let coordinator = MultiRaftBuilder::new(node_id)
+            .num_shards(3)
+            .total_slots(24)
+            .build_and_init()
+            .await
+            .unwrap();
+        coordinator.enable_slot_routing().await.unwrap();
+        Arc::new(coordinator)
+    }
+
+    /// Let `coordinator` ask another one for its topology.
+    async fn connect(
+        coordinator: &MultiRaftCoordinator,
+        peer: &Arc<MultiRaftCoordinator>,
+    ) -> tokio::sync::mpsc::Sender<()> {
+        let addr = SocketAddr::from(([127, 0, 0, 1], crate::testing::allocate_port()));
+        let handler = Arc::new(TopologyServer(peer.clone()));
+        let (server, shutdown_tx) =
+            crate::network::NetworkServer::new(addr, peer.node_id(), handler);
+        let listener = server.bind().await.unwrap();
+        tokio::spawn(server.serve(listener));
+        coordinator.register_node_address(peer.node_id(), addr);
+        shutdown_tx
+    }
+
+    fn finish_migrations(coordinator: &MultiRaftCoordinator) {
+        let slot_table = coordinator.slot_table().unwrap();
+        for slot_id in 0..slot_table.total_slots() as SlotId {
+            slot_table.mark_imported(slot_id);
+        }
+        coordinator
+            .slot_control_plane()
+            .unwrap()
+            .refresh_draining_shards();
+    }
+
+    fn migration_sources(coordinator: &MultiRaftCoordinator) -> Vec<(ShardId, Option<ShardId>)> {
+        let slots = coordinator.slot_table_snapshot().unwrap().slots;
+        slots
+            .iter()
+            .map(|slot| {
+                let from = slot.state.source_shard();
+                (slot.owner, from.filter(|_| slot.state.is_migrating()))
+            })
+            .collect()
+    }
+
+    /// A node that was away while slots moved twice must not look for their data at
+    /// the owner it remembers.
+    #[tokio::test]
+    async fn test_sync_learns_where_the_data_of_migrating_slots_is() {
+        let peer = coordinator_with_slots(1).await;
+        let added = peer.add_shard_dynamic(None).await.unwrap().shard_id;
+        finish_migrations(&peer);
+        peer.remove_shard_dynamic(added, None).await.unwrap();
+        let expected = migration_sources(&peer);
+        assert!(expected.iter().any(|(_, from)| *from == Some(added)));
+
+        let coordinator = coordinator_with_slots(2).await;
+        let _server = connect(&coordinator, &peer).await;
+        coordinator.sync_cluster_state().await.unwrap();
+        assert_eq!(migration_sources(&coordinator), expected);
+        assert_eq!(coordinator.slot_epoch(), peer.slot_epoch());
+
+        // The migrator has to copy from there as well
+        for migration in coordinator.slot_migrator().unwrap().active_migrations() {
+            assert_eq!(migration.from_shard, added);
+        }
+        // The shard is needed until then, but must not get any slots
+        assert!(coordinator.get_shard(added).is_some());
+        let control_plane = coordinator.slot_control_plane().unwrap();
+        assert!(!control_plane.is_shard_active(added));
+    }
+
+    /// The only message that tells about a removed shard can get lost, and a node
+    /// that restarts creates the initial shards again.
+    #[tokio::test]
+    async fn test_sync_notices_removed_shards() {
+        let peer = coordinator_with_slots(1).await;
+        peer.remove_shard_dynamic(0, None).await.unwrap();
+        finish_migrations(&peer);
+
+        let coordinator = coordinator_with_slots(2).await;
+        let _server = connect(&coordinator, &peer).await;
+        coordinator.sync_cluster_state().await.unwrap();
+        assert_eq!(
+            coordinator.get_shard(0).unwrap().state(),
+            ShardState::Removing
+        );
+
+        // It must not be given slots any more
+        let removed = coordinator.remove_shard_dynamic(1, None).await.unwrap();
+        assert_eq!(removed.reassignments.keys().collect::<Vec<_>>(), vec![&2]);
+    }
+
+    /// The other nodes may still have a shard this node added before it restarted, even
+    /// if it was removed since. A new shard needs an ID of its own.
+    #[tokio::test]
+    async fn test_restarted_node_does_not_reuse_shard_ids() {
+        for removes in [false, true] {
+            let before = coordinator_with_slots(1).await;
+            let first = before.add_shard_dynamic(None).await.unwrap().shard_id;
+            finish_migrations(&before);
+            if removes {
+                before.remove_shard_dynamic(first, None).await.unwrap();
+                finish_migrations(&before);
+            }
+            let peer = coordinator_with_slots(2).await;
+            let _server = connect(&peer, &before).await;
+            peer.sync_cluster_state().await.unwrap();
+
+            let restarted = coordinator_with_slots(1).await;
+            let _server = connect(&restarted, &peer).await;
+            restarted.sync_cluster_state().await.unwrap();
+            let second = restarted.add_shard_dynamic(None).await.unwrap().shard_id;
+            assert_ne!(second, first);
+        }
+    }
+
+    /// Peers can be behind as well.
+    #[tokio::test]
+    async fn test_sync_takes_the_newest_topology() {
+        let behind = coordinator_with_slots(1).await;
+        behind.add_shard_dynamic(None).await.unwrap();
+        let newest = coordinator_with_slots(3).await;
+        for _ in 0..2 {
+            newest.add_shard_dynamic(None).await.unwrap();
+        }
+
+        for _ in 0..8 {
+            let coordinator = coordinator_with_slots(2).await;
+            let _servers = (
+                connect(&coordinator, &behind).await,
+                connect(&coordinator, &newest).await,
+            );
+            coordinator.sync_cluster_state().await.unwrap();
+            assert_eq!(coordinator.slot_epoch(), newest.slot_epoch());
+            assert_eq!(migration_sources(&coordinator), migration_sources(&newest));
+        }
+    }
+
+    /// A migration ends with deleting the slot from its source.
+    #[tokio::test]
+    async fn test_no_slot_migrates_from_a_shard_to_itself() {
+        let coordinator = coordinator_with_slots(1).await;
+        let new_epoch = coordinator.get_slot_table_epoch() + 1;
+        let broadcast = ShardCreationBroadcast::new(1, 2, vec![(0, 2), (2, 2)], new_epoch, 9);
+        let ack = coordinator.handle_shard_creation_broadcast(broadcast).await;
+        assert!(ack.unwrap().success);
+
+        // Slot 2 has been on shard 2 before
+        let sources = migration_sources(&coordinator);
+        assert_eq!((sources[0], sources[2]), ((2, Some(0)), (2, None)));
+        let migrator = coordinator.slot_migrator().unwrap();
+        assert_eq!(migrator.active_migrations().len(), 1);
+    }
+
+    /// Ordering the change with other nodes can take long, and a caller like the
+    /// dashboard may be gone by then.
+    #[tokio::test]
+    async fn test_abandoned_add_shard_leaves_no_shard_behind() {
+        struct NeverOrdered;
+
+        #[async_trait::async_trait]
+        impl TopologyEpochs for NeverOrdered {
+            async fn claim_next(&self, _coordinator: &MultiRaftCoordinator) -> Result<u64> {
+                std::future::pending().await
+            }
+        }
+
+        let coordinator = coordinator_with_slots(1).await;
+        let adding = coordinator.add_shard_dynamic(Some(&NeverOrdered));
+        let result = tokio::time::timeout(Duration::from_millis(100), adding).await;
+        assert!(result.is_err());
+        assert_eq!(coordinator.shard_info().len(), 3);
+    }
+
+    /// A step of a migration records its result for the slot. It must not end up in
+    /// the next migration of that slot.
+    #[tokio::test]
+    async fn test_topology_changes_wait_for_running_migration_steps() {
+        let coordinator = coordinator_with_slots(1).await;
+        let peer = coordinator_with_slots(3).await;
+        for _ in 0..4 {
+            peer.add_shard_dynamic(None).await.unwrap();
+        }
+        let _server = connect(&coordinator, &peer).await;
+
+        let epoch = coordinator.get_slot_table_epoch();
+        let created = ShardCreationBroadcast::new(1, 9, vec![(0, 9)], epoch + 1, 3);
+        let removed =
+            crate::network::rpc::ShardRemovalBroadcast::new(2, 0, vec![(3, 1)], epoch + 1, 3);
+        let changes: Vec<futures::future::BoxFuture<'_, ()>> = vec![
+            Box::pin(async {
+                coordinator.add_shard_dynamic(None).await.unwrap();
+            }),
+            Box::pin(async {
+                coordinator.remove_shard_dynamic(2, None).await.unwrap();
+            }),
+            Box::pin(async {
+                let result = coordinator.handle_shard_creation_broadcast(created).await;
+                result.unwrap();
+            }),
+            Box::pin(async {
+                let result = coordinator.handle_shard_removal_broadcast(removed).await;
+                result.unwrap();
+            }),
+            Box::pin(async { coordinator.sync_cluster_state().await.unwrap() }),
+        ];
+
+        let migrator = coordinator.slot_migrator().unwrap();
+        for change in changes {
+            let step = migrator.begin_step().await;
+            let change = tokio::time::timeout(Duration::from_millis(300), change).await;
+            assert!(change.is_err(), "the topology changed during a step");
+            assert_eq!(coordinator.get_slot_table_epoch(), epoch);
+            drop(step);
+        }
+
+        // Obsolete migrations are replaced together with the change
+        coordinator.add_shard_dynamic(None).await.unwrap();
+        coordinator.sync_cluster_state().await.unwrap();
+        let slots = coordinator.slot_table_snapshot().unwrap().slots;
+        for migration in migrator.active_migrations() {
+            let slot = &slots[migration.slot_id as usize];
+            assert_eq!(migration.to_shard, slot.owner);
+            assert_eq!(Some(migration.from_shard), slot.state.source_shard());
+        }
+    }
+
+    /// A change on top of one this node has missed would hide that it has missed one.
+    #[tokio::test]
+    async fn test_change_after_a_missed_one_waits_for_a_sync() {
+        let peer = coordinator_with_slots(1).await;
+        let first = peer.slot_table_snapshot().unwrap();
+        peer.add_shard_dynamic(None).await.unwrap();
+        let added = peer.add_shard_dynamic(None).await.unwrap();
+        let moves = added.reassignment.moves.iter();
+        let slots: Vec<_> = moves.map(|(slot, _, to)| (*slot, *to)).collect();
+        let epoch = added.new_epoch.value();
+
+        // The peers cannot be reached at first
+        let coordinator = coordinator_with_slots(2).await;
+        let created = ShardCreationBroadcast::new(1, added.shard_id, slots, epoch, 1);
+        let ack = coordinator.handle_shard_creation_broadcast(created).await;
+        assert!(!ack.unwrap().success);
+        let removed = crate::network::rpc::ShardRemovalBroadcast::new(2, 0, vec![], epoch, 1);
+        let ack = coordinator.handle_shard_removal_broadcast(removed).await;
+        assert!(!ack.unwrap().success);
+        assert_eq!(coordinator.slot_epoch(), Some(first.epoch));
+
+        let _server = connect(&coordinator, &peer).await;
+        coordinator.sync_cluster_state().await.unwrap();
+        assert_eq!(coordinator.slot_epoch(), peer.slot_epoch());
+        assert_eq!(migration_sources(&coordinator), migration_sources(&peer));
+    }
+
+    /// A new shard gets no slots if there are more shards than slots.
+    #[tokio::test]
+    async fn test_shard_without_slots_advances_the_epoch() {
+        let coordinator = coordinator_with_slots(1).await;
+        let new_epoch = coordinator.get_slot_table_epoch() + 1;
+        let broadcast = ShardCreationBroadcast::new(1, 7, vec![], new_epoch, 9);
+        let ack = coordinator.handle_shard_creation_broadcast(broadcast).await;
+        assert_eq!(ack.unwrap().local_epoch, new_epoch);
+        assert_eq!(coordinator.get_slot_table_epoch(), new_epoch);
     }
 }

@@ -417,7 +417,7 @@ impl MigrationRoutingConfig {
 
 // ==================== Dual Write Failure Tracking ====================
 
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
@@ -497,6 +497,9 @@ pub struct DualWriteTracker {
     /// Lock for global pruning operations that need to touch all shards.
     /// Only used when global limit is hit and we need to prune across shards.
     prune_lock: Mutex<()>,
+    /// Shards with failures that were dropped, so that reconciling the others does
+    /// not bring the target node up to date.
+    incomplete: DashSet<ShardId>,
 }
 
 impl Default for DualWriteTracker {
@@ -515,6 +518,7 @@ impl DualWriteTracker {
             max_total_failures: 100000, // 100K total across all shards
             max_failure_age: std::time::Duration::from_secs(300), // 5 minutes
             prune_lock: Mutex::new(()),
+            incomplete: DashSet::new(),
         }
     }
 
@@ -530,6 +534,7 @@ impl DualWriteTracker {
             max_total_failures: max_failures_per_shard * 10, // Default to 10x per-shard limit
             max_failure_age,
             prune_lock: Mutex::new(()),
+            incomplete: DashSet::new(),
         }
     }
 
@@ -565,6 +570,7 @@ impl DualWriteTracker {
                     max_total = self.max_total_failures,
                     "Global dual-write failure limit reached, dropping failure"
                 );
+                self.incomplete.insert(shard_id);
                 return false;
             }
         }
@@ -582,6 +588,7 @@ impl DualWriteTracker {
 
             if pruned > 0 {
                 self.total_count.fetch_sub(pruned, AtomicOrdering::Relaxed);
+                self.incomplete.insert(shard_id);
                 tracing::debug!(
                     shard_id,
                     pruned_count = pruned,
@@ -596,6 +603,7 @@ impl DualWriteTracker {
                     count = shard_failures.len(),
                     "Per-shard dual-write failure limit reached, dropping failure"
                 );
+                self.incomplete.insert(shard_id);
                 return false;
             }
         }
@@ -612,7 +620,8 @@ impl DualWriteTracker {
 
     /// Get all failures for a shard that need reconciliation.
     ///
-    /// This also prunes stale entries to prevent unbounded memory growth.
+    /// This also prunes stale entries to prevent unbounded memory growth. The
+    /// target node misses those writes for good, see `is_incomplete`.
     /// Returns cloned failures for processing without holding the lock long.
     pub fn get_failures_for_reconciliation(&self, shard_id: ShardId) -> Vec<FailedDualWrite> {
         if let Some(mut entry) = self.failures.get_mut(&shard_id) {
@@ -625,6 +634,7 @@ impl DualWriteTracker {
             let pruned = before - shard_failures.len();
             if pruned > 0 {
                 self.total_count.fetch_sub(pruned, AtomicOrdering::Relaxed);
+                self.incomplete.insert(shard_id);
                 tracing::debug!(
                     shard_id,
                     pruned,
@@ -662,8 +672,14 @@ impl DualWriteTracker {
         self.failure_count(shard_id) > 0
     }
 
+    /// Check if failures of a shard were dropped and can no longer be reconciled.
+    pub fn is_incomplete(&self, shard_id: ShardId) -> bool {
+        self.incomplete.contains(&shard_id)
+    }
+
     /// Clear all failures for a shard after successful reconciliation.
     pub fn clear_reconciled(&self, shard_id: ShardId) {
+        self.incomplete.remove(&shard_id);
         if let Some((_, removed)) = self.failures.remove(&shard_id) {
             let count = removed.len();
             self.total_count.fetch_sub(count, AtomicOrdering::Relaxed);
@@ -713,6 +729,7 @@ impl DualWriteTracker {
             shard_failures.retain(|f| !f.is_stale(self.max_failure_age));
             let pruned = before - shard_failures.len();
             if pruned > 0 {
+                self.incomplete.insert(shard_id);
                 tracing::debug!(
                     shard_id,
                     pruned_count = pruned,
@@ -962,5 +979,24 @@ mod tests {
             router.default_strategy(),
             MigrationRoutingStrategy::BlockWrites
         );
+    }
+
+    #[test]
+    fn test_dropped_dual_write_failures_are_noticed() {
+        let tracker = DualWriteTracker::with_limits(2, std::time::Duration::from_secs(60));
+        for (key, is_recorded) in [(b"a", true), (b"b", true), (b"c", false)] {
+            assert!(!tracker.is_incomplete(1));
+            let recorded = tracker.record_failure(1, key.to_vec(), b"v".to_vec(), "error");
+            assert_eq!(recorded, is_recorded);
+        }
+        assert!(tracker.is_incomplete(1));
+        tracker.clear_reconciled(1);
+        assert!(!tracker.is_incomplete(1));
+
+        // Too old to be reconciled
+        let tracker = DualWriteTracker::with_limits(2, std::time::Duration::ZERO);
+        tracker.record_failure(1, b"a".to_vec(), b"v".to_vec(), "error");
+        assert!(tracker.get_failures_for_reconciliation(1).is_empty());
+        assert!(tracker.is_incomplete(1));
     }
 }

@@ -61,7 +61,8 @@ mod writer;
 pub use format::{FormatError, SnapshotEntry, SnapshotHeader, HEADER_SIZE, MAGIC, VERSION};
 pub use manager::{CheckpointConfig, CheckpointManager, RaftStateProvider, SnapshotInfo};
 pub use raft_snapshot_data::{
-    deserialize_snapshot_data, is_valid_snapshot_data, serialize_snapshot_data, SnapshotDataError,
+    deserialize_snapshot, deserialize_snapshot_data, is_valid_snapshot_data,
+    serialize_snapshot_data, serialize_snapshot_data_with_extra, SnapshotDataError,
     SnapshotEntry as RaftSnapshotEntry,
 };
 pub use reader::{SnapshotIterator, SnapshotReader};

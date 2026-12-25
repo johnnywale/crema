@@ -5,6 +5,7 @@
 //! - Web dashboards on ports 8081, 8082, 8083
 //! - 8 shards for horizontal scaling
 //! - 100 sample entries seeded via a FOLLOWER node (demonstrates forwarding)
+//! - Every dashboard shows the issues, state and logs of the whole cluster
 //! - Background traffic generator targeting follower node for live metrics
 //!
 //! The demo sends all writes to a follower node to demonstrate per-shard Raft
@@ -17,8 +18,11 @@
 //!   http://localhost:8081 (Node 1)
 //!   http://localhost:8082 (Node 2)
 //!   http://localhost:8083 (Node 3)
+//!
+//! To see how the dashboard reports a failure, let a node stop after 30 seconds:
+//!   DEMO_FAIL_NODE=3 cargo run --example dashboard-demo --features dashboard
 
-use crema::dashboard::{DashboardConfig, DashboardServer};
+use crema::dashboard::{DashboardConfig, DashboardServer, EventLog};
 use crema::{
     CacheConfig, DistributedCache, MemberlistConfig, MemberlistDiscovery, MultiRaftCacheConfig,
     PeerManagementConfig, RaftConfig,
@@ -27,15 +31,26 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
+use tracing::field::{Field, Visit};
+use tracing_subscriber::layer::{Context, SubscriberExt};
+use tracing_subscriber::util::SubscriberInitExt;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Initialize tracing
-    tracing_subscriber::fmt()
-        .with_env_filter(
+    // Initialize tracing. The dashboards also show the warnings and errors.
+    let event_log = Arc::new(EventLog::new(200));
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::EnvFilter::new(
             std::env::var("RUST_LOG").unwrap_or_else(|_| "info,crema=info".to_string()),
-        )
+        ))
+        .with(tracing_subscriber::fmt::layer())
+        .with(DashboardLogLayer(event_log.clone()))
         .init();
+
+    let fail_node: Option<u64> = match std::env::var("DEMO_FAIL_NODE") {
+        Ok(id) => Some(id.parse()?),
+        Err(_) => None,
+    };
 
     println!("===========================================");
     println!("     Crema Dashboard Demo");
@@ -147,9 +162,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         caches.push(cache.clone());
 
         // Create and start dashboard
-        let dashboard_config = DashboardConfig::default()
+        let mut dashboard_config = DashboardConfig::default()
             .with_port(node_config.dashboard_port)
-            .with_bind_addr("127.0.0.1");
+            .with_bind_addr("127.0.0.1")
+            .with_event_log(event_log.clone());
+        for node in nodes.iter().filter(|n| n.node_id != node_config.node_id) {
+            dashboard_config = dashboard_config.with_peer_dashboard(
+                node.node_id,
+                format!("http://127.0.0.1:{}", node.dashboard_port),
+            );
+        }
 
         let dashboard = DashboardServer::new(cache.clone(), dashboard_config);
         let _url = dashboard.url();
@@ -336,6 +358,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Press Ctrl+C to stop...");
     println!();
 
+    if let Some(idx) = nodes.iter().position(|n| Some(n.node_id) == fail_node) {
+        println!("Node {} will stop in 30 seconds.", nodes[idx].node_id);
+        let cache = caches[idx].clone();
+        let dashboard = dashboard_handles.swap_remove(idx);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            println!("Stopping Node {}...", cache.node_id());
+            dashboard.abort();
+            cache.shutdown().await;
+        });
+    }
+
     // Wait for Ctrl+C
     tokio::signal::ctrl_c().await?;
 
@@ -361,4 +395,40 @@ struct NodeConfig {
     raft_addr: SocketAddr,
     memberlist_addr: SocketAddr,
     dashboard_port: u16,
+}
+
+/// Passes warnings and errors to the dashboards.
+struct DashboardLogLayer(Arc<EventLog>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DashboardLogLayer {
+    fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+        let metadata = event.metadata();
+        // More severe levels are smaller
+        if *metadata.level() <= tracing::Level::WARN {
+            let mut text = EventText::default();
+            event.record(&mut text);
+            self.0.push(
+                metadata.level().as_str(),
+                metadata.target(),
+                format!("{}{}", text.message, text.fields),
+            );
+        }
+    }
+}
+
+/// The message of a log event, and its fields as ` name=value`.
+#[derive(Default)]
+struct EventText {
+    message: String,
+    fields: String,
+}
+
+impl Visit for EventText {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.message = format!("{value:?}");
+        } else {
+            self.fields += &format!(" {}={value:?}", field.name());
+        }
+    }
 }

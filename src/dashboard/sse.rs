@@ -1,7 +1,7 @@
 //! Server-Sent Events for real-time updates.
 
 use axum::{
-    extract::State,
+    extract::{Extension, State},
     response::sse::{Event, Sse},
 };
 use futures::stream::{self, Stream};
@@ -15,17 +15,23 @@ use crate::dashboard::types::{
     ClusterStatusResponse, MetricsResponse, ShardInfoResponse, ShardsResponse,
 };
 
+/// Time between two updates sent to a dashboard client.
+#[derive(Debug, Clone, Copy)]
+pub struct UpdateInterval(pub Duration);
+
 /// GET /api/events - Server-Sent Events stream
 pub async fn events_stream(
     State(cache): State<Arc<DistributedCache>>,
+    Extension(UpdateInterval(interval)): Extension<UpdateInterval>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let stream = stream::unfold(cache, |cache| async move {
-        tokio::time::sleep(Duration::from_secs(1)).await;
+    let stream = stream::unfold(cache, move |cache| async move {
+        tokio::time::sleep(interval).await;
 
         // Collect all events to send
         let mut events = Vec::new();
 
-        // Metrics event
+        // Metrics event. stats() brings the gauges up to date.
+        cache.stats();
         let snapshot = cache.metrics().snapshot();
         let hit_rate = if snapshot.get_total > 0 {
             snapshot.get_hits as f64 / snapshot.get_total as f64

@@ -1,5 +1,6 @@
 //! Network communication layer.
 
+pub(crate) mod framing;
 pub mod router;
 pub mod rpc;
 pub mod server;

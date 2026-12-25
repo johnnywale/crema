@@ -34,6 +34,7 @@ use crate::consensus::transport::{
     TransportMetrics, TransportMetricsSnapshot,
 };
 use crate::error::{NetworkError, Result};
+use crate::network::framing;
 use crate::network::rpc::{encode_message_into, Message, RaftMessageWrapper, ShardRaftMessage};
 use crate::types::NodeId;
 use crate::Error;
@@ -49,6 +50,7 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinSet;
 use tracing::{debug, error, info, trace, warn};
 
 use super::rpc::ShardId;
@@ -100,7 +102,6 @@ enum TransportCommand {
 /// Per-peer worker state.
 struct PeerWorker {
     peer_id: NodeId,
-    #[allow(dead_code)]
     addr: SocketAddr,
     high_priority_tx: mpsc::Sender<PendingMessage>,
     normal_priority_tx: mpsc::Sender<PendingMessage>,
@@ -130,7 +131,6 @@ pub struct NodeMessageRouter {
     metrics: Arc<TransportMetrics>,
     connection_semaphore: Arc<Semaphore>,
     backpressure_callback: Option<BackpressureCallback>,
-    pending_messages: Arc<RwLock<HashMap<NodeId, VecDeque<PendingMessage>>>>,
     shutdown: AtomicBool,
 }
 
@@ -141,7 +141,6 @@ impl NodeMessageRouter {
         let workers = Arc::new(RwLock::new(HashMap::new()));
         let metrics = Arc::new(TransportMetrics::default());
         let connection_semaphore = Arc::new(Semaphore::new(config.max_connections));
-        let pending_messages = Arc::new(RwLock::new(HashMap::new()));
 
         let (command_tx, command_rx) = mpsc::unbounded_channel();
 
@@ -172,7 +171,6 @@ impl NodeMessageRouter {
             metrics,
             connection_semaphore,
             backpressure_callback: None,
-            pending_messages,
             shutdown: AtomicBool::new(false),
         }
     }
@@ -201,8 +199,17 @@ impl NodeMessageRouter {
     pub async fn add_peer(&self, id: NodeId, addr: SocketAddr) {
         self.peers.write().insert(id, addr);
 
-        if self.config.enable_connection_prewarming {
-            self.ensure_worker(id, addr).await;
+        // A worker keeps the address it was started with, so replace it when
+        // the peer is added again at another address.
+        let has_stale_worker = self
+            .workers
+            .read()
+            .get(&id)
+            .is_some_and(|worker| worker.addr != addr);
+        if has_stale_worker {
+            self.update_peer(id, addr);
+        } else if self.config.enable_connection_prewarming {
+            self.ensure_worker(id, addr);
         }
 
         debug!(node_id = self.node_id, peer_id = id, %addr, "Peer added to router");
@@ -210,6 +217,7 @@ impl NodeMessageRouter {
 
     /// Update a peer's address.
     pub fn update_peer(&self, id: NodeId, addr: SocketAddr) {
+        self.peers.write().insert(id, addr);
         let _ = self.command_tx.send(TransportCommand::UpdatePeer {
             peer_id: id,
             new_addr: addr,
@@ -219,6 +227,9 @@ impl NodeMessageRouter {
 
     /// Remove a peer from the router.
     pub fn remove_peer(&self, id: NodeId) {
+        // Right away, so that adding the peer again is not undone when the
+        // dispatcher gets to the command
+        self.peers.write().remove(&id);
         let _ = self
             .command_tx
             .send(TransportCommand::RemovePeer { peer_id: id });
@@ -285,50 +296,17 @@ impl NodeMessageRouter {
             enqueued_at: Instant::now(),
         };
 
-        // Try to send via worker (use high priority for forwarded commands)
-        let worker = {
-            let workers = self.workers.read();
-            workers.get(&to).map(|w| w.high_priority_tx.clone())
+        // Send via worker (use high priority for forwarded commands)
+        let Some((tx, _)) = self.peer_queues(to) else {
+            return Err(Error::from(NetworkError::SendFailed(
+                "unknown peer".to_string(),
+            )));
         };
 
-        if let Some(tx) = worker {
-            match tx.try_send(pending) {
-                Ok(_) => {
-                    trace!(from = self.node_id, to, "Custom message queued");
-                    Ok(())
-                }
-                Err(_) => Err(Error::from(NetworkError::SendFailed(
-                    "peer queue full".to_string(),
-                ))),
-            }
-        } else {
-            // Check if peer is known but worker not ready
-            let peer_known = self.peers.read().contains_key(&to);
-            if peer_known {
-                // Ensure worker exists
-                if let Some(addr) = self.get_peer(to) {
-                    self.ensure_worker(to, addr).await;
-                    // Retry send
-                    let worker = {
-                        let workers = self.workers.read();
-                        workers.get(&to).map(|w| w.high_priority_tx.clone())
-                    };
-                    if let Some(tx) = worker {
-                        match tx.try_send(pending) {
-                            Ok(_) => return Ok(()),
-                            Err(_) => {
-                                return Err(Error::from(NetworkError::SendFailed(
-                                    "peer queue full after worker creation".to_string(),
-                                )));
-                            }
-                        }
-                    }
-                }
-            }
-            Err(Error::from(NetworkError::SendFailed(
-                "unknown peer".to_string(),
-            )))
-        }
+        tx.try_send(pending)
+            .map_err(|_| Error::from(NetworkError::SendFailed("peer queue full".to_string())))?;
+        trace!(from = self.node_id, to, "Custom message queued");
+        Ok(())
     }
 
     /// Send multiple main Raft messages.
@@ -384,14 +362,7 @@ impl NodeMessageRouter {
             enqueued_at: Instant::now(),
         };
 
-        let worker = {
-            let workers = self.workers.read();
-            workers
-                .get(&to)
-                .map(|w| (w.high_priority_tx.clone(), w.normal_priority_tx.clone()))
-        };
-
-        if let Some((hp_tx, np_tx)) = worker {
+        if let Some((hp_tx, np_tx)) = self.peer_queues(to) {
             let tx = match priority {
                 MessagePriority::High => &hp_tx,
                 MessagePriority::Normal => &np_tx,
@@ -433,38 +404,10 @@ impl NodeMessageRouter {
                 }
             }
         } else {
-            // Worker doesn't exist, check if peer is known
-            let peer_known = self.peers.read().contains_key(&to);
-            if peer_known {
-                let mut pending_map = self.pending_messages.write();
-                let queue = pending_map.entry(to).or_default();
-
-                if queue.len() < self.config.max_pending_retries {
-                    queue.push_back(pending);
-                    debug!(
-                        node_id = self.node_id,
-                        to,
-                        queue_len = queue.len(),
-                        "Message queued for pending peer"
-                    );
-                } else {
-                    self.metrics
-                        .messages_dropped_queue_full
-                        .fetch_add(1, Ordering::Relaxed);
-                    debug!(
-                        node_id = self.node_id,
-                        to, "Pending queue full, message dropped"
-                    );
-                    return Err(Error::from(NetworkError::SendFailed(
-                        "pending queue full".to_string(),
-                    )));
-                }
-            } else {
-                debug!(node_id = self.node_id, to, "Unknown peer, message dropped");
-                return Err(Error::from(NetworkError::SendFailed(
-                    "unknown peer".to_string(),
-                )));
-            }
+            debug!(node_id = self.node_id, to, "Unknown peer, message dropped");
+            return Err(Error::from(NetworkError::SendFailed(
+                "unknown peer".to_string(),
+            )));
         }
 
         trace!(
@@ -478,75 +421,67 @@ impl NodeMessageRouter {
         Ok(())
     }
 
-    async fn ensure_worker(&self, peer_id: NodeId, addr: SocketAddr) {
-        let hp_tx_clone;
-        {
-            let mut workers = self.workers.write();
+    /// Start a worker for a peer unless it already has one.
+    fn ensure_worker(&self, peer_id: NodeId, addr: SocketAddr) {
+        let mut workers = self.workers.write();
 
-            if workers.contains_key(&peer_id) {
-                return;
-            }
-
-            let (hp_tx, hp_rx) = mpsc::channel(self.config.per_peer_queue_size);
-            let (np_tx, np_rx) = mpsc::channel(self.config.per_peer_queue_size);
-            let (control_tx, control_rx) = mpsc::unbounded_channel();
-
-            hp_tx_clone = hp_tx.clone();
-
-            let handle = {
-                let config = self.config.clone();
-                let metrics = self.metrics.clone();
-                let semaphore = self.connection_semaphore.clone();
-                let prewarm = self.config.enable_connection_prewarming;
-
-                tokio::spawn(async move {
-                    Self::peer_worker_loop(
-                        peer_id, addr, hp_rx, np_rx, control_rx, config, metrics, semaphore,
-                        prewarm,
-                    )
-                    .await;
-                })
-            };
-
-            workers.insert(
-                peer_id,
-                PeerWorker {
-                    peer_id,
-                    addr,
-                    high_priority_tx: hp_tx,
-                    normal_priority_tx: np_tx,
-                    control_tx,
-                    handle,
-                },
-            );
-
-            debug!(node_id = self.node_id, peer_id, "Peer worker created");
+        if workers.contains_key(&peer_id) {
+            return;
         }
 
-        // Forward pending messages to the new worker
-        let pending_msgs: Vec<PendingMessage> = {
-            let mut pending_map = self.pending_messages.write();
-            pending_map
-                .remove(&peer_id)
-                .map(|q| q.into_iter().collect())
-                .unwrap_or_default()
+        let (hp_tx, hp_rx) = mpsc::channel(self.config.per_peer_queue_size);
+        let (np_tx, np_rx) = mpsc::channel(self.config.per_peer_queue_size);
+        let (control_tx, control_rx) = mpsc::unbounded_channel();
+
+        let handle = {
+            let config = self.config.clone();
+            let metrics = self.metrics.clone();
+            let semaphore = self.connection_semaphore.clone();
+            let prewarm = self.config.enable_connection_prewarming;
+
+            tokio::spawn(async move {
+                Self::peer_worker_loop(
+                    peer_id, addr, hp_rx, np_rx, control_rx, config, metrics, semaphore, prewarm,
+                )
+                .await;
+            })
         };
 
-        if !pending_msgs.is_empty() {
-            let count = pending_msgs.len();
-            for msg in pending_msgs {
-                if hp_tx_clone.try_send(msg).is_err() {
-                    debug!(
-                        node_id = self.node_id,
-                        peer_id, "Failed to forward pending message to worker"
-                    );
-                }
-            }
-            debug!(
-                node_id = self.node_id,
-                peer_id, count, "Forwarded pending messages to worker"
-            );
-        }
+        workers.insert(
+            peer_id,
+            PeerWorker {
+                peer_id,
+                addr,
+                high_priority_tx: hp_tx,
+                normal_priority_tx: np_tx,
+                control_tx,
+                handle,
+            },
+        );
+
+        debug!(node_id = self.node_id, peer_id, "Peer worker created");
+    }
+
+    /// Get the send queues of a peer's worker, starting the worker if needed.
+    ///
+    /// Returns None if the peer is not registered.
+    #[allow(clippy::type_complexity)]
+    fn peer_queues(
+        &self,
+        peer_id: NodeId,
+    ) -> Option<(mpsc::Sender<PendingMessage>, mpsc::Sender<PendingMessage>)> {
+        let find = || {
+            self.workers
+                .read()
+                .get(&peer_id)
+                .map(|w| (w.high_priority_tx.clone(), w.normal_priority_tx.clone()))
+        };
+
+        find().or_else(|| {
+            let addr = self.get_peer(peer_id)?;
+            self.ensure_worker(peer_id, addr);
+            find()
+        })
     }
 
     fn determine_priority(msg: &RaftMessage) -> MessagePriority {
@@ -592,8 +527,6 @@ impl NodeMessageRouter {
                         });
                     }
 
-                    peers.write().insert(peer_id, new_addr);
-
                     let (hp_tx, hp_rx) = mpsc::channel(config.per_peer_queue_size);
                     let (np_tx, np_rx) = mpsc::channel(config.per_peer_queue_size);
                     let (control_tx, control_rx) = mpsc::unbounded_channel();
@@ -628,7 +561,6 @@ impl NodeMessageRouter {
                 }
 
                 TransportCommand::RemovePeer { peer_id } => {
-                    peers.write().remove(&peer_id);
                     if let Some(worker) = workers.write().remove(&peer_id) {
                         tokio::spawn(async move {
                             let (tx, rx) = oneshot::channel();
@@ -641,6 +573,9 @@ impl NodeMessageRouter {
 
                 TransportCommand::Shutdown(ack) => {
                     info!(node_id, "Initiating router shutdown");
+
+                    // Forget the peers so that a late send does not start a new worker
+                    peers.write().clear();
 
                     let worker_list: Vec<PeerWorker> = {
                         let mut current_workers = workers.write();
@@ -696,6 +631,19 @@ impl NodeMessageRouter {
         let mut last_connection_failure: Option<Instant> = None;
         let mut pending_retry: VecDeque<PendingMessage> = VecDeque::new();
 
+        // Large messages would hold up the heartbeats behind them. Their task stops when
+        // this worker does.
+        let (large_tx, large_rx) = mpsc::unbounded_channel();
+        let mut large_messages = JoinSet::new();
+        large_messages.spawn(Self::large_message_loop(
+            peer_id,
+            addr,
+            large_rx,
+            config.clone(),
+            metrics.clone(),
+            semaphore.clone(),
+        ));
+
         if prewarm {
             debug!(peer_id, "Pre-warming connection");
             connection =
@@ -716,7 +664,20 @@ impl NodeMessageRouter {
         let mut batch_buffer: Vec<PendingMessage> = Vec::with_capacity(config.batch_max_messages);
         let batch_delay = config.batch_delay;
 
+        // When the current batch and the wait for the next retry began. The timers
+        // are set up again for each message, so without this, steady traffic would
+        // keep pushing them back.
+        let mut batch_since: Option<Instant> = None;
+        let mut retry_since: Option<Instant> = None;
+
         loop {
+            if batch_buffer.is_empty() {
+                batch_since = None;
+            }
+            if pending_retry.is_empty() || connection.is_none() {
+                retry_since = None;
+            }
+
             let idle_timeout_fut = if let Some(idle_timeout) = config.idle_timeout {
                 let elapsed = last_activity.elapsed();
                 if elapsed >= idle_timeout {
@@ -729,17 +690,15 @@ impl NodeMessageRouter {
             };
 
             let batch_timeout_fut = if !batch_buffer.is_empty() {
-                if let Some(delay) = batch_delay {
-                    tokio::time::sleep(delay)
-                } else {
-                    tokio::time::sleep(Duration::ZERO)
-                }
+                let waited = batch_since.get_or_insert_with(Instant::now).elapsed();
+                tokio::time::sleep(batch_delay.unwrap_or_default().saturating_sub(waited))
             } else {
                 tokio::time::sleep(Duration::from_secs(86400 * 365))
             };
 
             let retry_timeout_fut = if !pending_retry.is_empty() && connection.is_some() {
-                tokio::time::sleep(Duration::from_millis(100))
+                let waited = retry_since.get_or_insert_with(Instant::now).elapsed();
+                tokio::time::sleep(Duration::from_millis(100).saturating_sub(waited))
             } else {
                 tokio::time::sleep(Duration::from_secs(86400 * 365))
             };
@@ -768,6 +727,7 @@ impl NodeMessageRouter {
                 }
 
                 _ = retry_timeout_fut, if !pending_retry.is_empty() && connection.is_some() => {
+                    retry_since = None;
                     Self::handle_pending_retry(
                         peer_id, addr, &mut pending_retry, &mut connection, &mut buffer,
                         &config, &metrics, &semaphore, &mut last_activity,
@@ -792,6 +752,10 @@ impl NodeMessageRouter {
 
                 Some(msg) = normal_priority_rx.recv(), if high_priority_rx.is_empty() => {
                     last_activity = Instant::now();
+                    if msg.msg.is_large_raft_message() {
+                        let _ = large_tx.send(msg);
+                        continue;
+                    }
                     if let Some(msg) = Self::ensure_connection_or_queue_retry(
                         peer_id, addr, msg, &mut connection, &mut pending_retry,
                         &config, &metrics, &semaphore, &mut last_connection_failure,
@@ -836,10 +800,44 @@ impl NodeMessageRouter {
                     let _ = ack.send(());
                     break;
                 }
+
+                // Every queue is closed: the transport was dropped
+                else => break,
             }
         }
 
         Self::cleanup_on_exit(peer_id, &mut connection, &mut pending_retry, &metrics).await;
+    }
+
+    /// Send large Raft messages one after the other, each over a connection of its own.
+    async fn large_message_loop(
+        peer_id: NodeId,
+        addr: SocketAddr,
+        mut messages: mpsc::UnboundedReceiver<PendingMessage>,
+        config: TransportConfig,
+        metrics: Arc<TransportMetrics>,
+        semaphore: Arc<Semaphore>,
+    ) {
+        while let Some(msg) = messages.recv().await {
+            let mut connection = None;
+            Self::process_message(
+                peer_id,
+                addr,
+                msg,
+                &mut connection,
+                &mut BytesMut::new(),
+                &config,
+                &metrics,
+                &semaphore,
+                MessagePriority::Normal,
+                &mut None,
+            )
+            .await;
+            if let Some(mut conn) = connection {
+                let _ = conn.stream.shutdown().await;
+                metrics.active_connections.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Attempt a background reconnection when disconnected.
@@ -1019,31 +1017,48 @@ impl NodeMessageRouter {
             .await;
         }
 
-        let flush_timeout = tokio::time::sleep(Duration::from_secs(1));
-        tokio::pin!(flush_timeout);
+        // Flush all remaining messages (with timeout). Closing the queues makes
+        // recv() return None once they are empty, so an idle worker stops at once.
+        high_priority_rx.close();
+        normal_priority_rx.close();
 
-        loop {
-            tokio::select! {
-                Some(msg) = high_priority_rx.recv() => {
-                    Self::process_message(
-                        peer_id, addr, msg, connection, buffer,
-                        config, metrics, semaphore, MessagePriority::High,
-                        last_connection_failure,
-                    ).await;
-                }
-                Some(msg) = normal_priority_rx.recv() => {
-                    Self::process_message(
-                        peer_id, addr, msg, connection, buffer,
-                        config, metrics, semaphore, MessagePriority::Normal,
-                        last_connection_failure,
-                    ).await;
-                }
-                _ = &mut flush_timeout => {
-                    warn!(peer_id, "Flush timeout, forcing stop");
-                    break;
-                }
-                else => break,
+        let flush = async {
+            while let Some(msg) = high_priority_rx.recv().await {
+                Self::process_message(
+                    peer_id,
+                    addr,
+                    msg,
+                    connection,
+                    buffer,
+                    config,
+                    metrics,
+                    semaphore,
+                    MessagePriority::High,
+                    last_connection_failure,
+                )
+                .await;
             }
+            while let Some(msg) = normal_priority_rx.recv().await {
+                Self::process_message(
+                    peer_id,
+                    addr,
+                    msg,
+                    connection,
+                    buffer,
+                    config,
+                    metrics,
+                    semaphore,
+                    MessagePriority::Normal,
+                    last_connection_failure,
+                )
+                .await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(1), flush)
+            .await
+            .is_err()
+        {
+            warn!(peer_id, "Flush timeout, forcing stop");
         }
     }
 
@@ -1110,7 +1125,7 @@ impl NodeMessageRouter {
         }
 
         if let Some(ref mut conn) = connection {
-            buffer.clear();
+            framing::reset_buffer(buffer);
 
             for pending in batch.iter() {
                 let send_start = Instant::now();
@@ -1125,7 +1140,7 @@ impl NodeMessageRouter {
                 }
             }
 
-            match tokio::time::timeout(config.write_timeout, conn.stream.write_all(buffer)).await {
+            match framing::write_all_in_time(&mut conn.stream, buffer, config.write_timeout).await {
                 Ok(Ok(_)) => {
                     if let Err(e) = conn.stream.flush().await {
                         warn!(peer_id, error = %e, "Batch flush failed");
@@ -1216,7 +1231,7 @@ impl NodeMessageRouter {
             }
 
             if let Some(ref mut conn) = connection {
-                buffer.clear();
+                framing::reset_buffer(buffer);
 
                 match Self::send_message_to_stream(&mut conn.stream, &pending.msg, buffer, config)
                     .await
@@ -1363,10 +1378,10 @@ impl NodeMessageRouter {
         buffer: &mut BytesMut,
         config: &TransportConfig,
     ) -> Result<()> {
-        buffer.clear();
+        framing::reset_buffer(buffer);
         encode_message_into(msg, buffer)?;
 
-        tokio::time::timeout(config.write_timeout, stream.write_all(buffer))
+        framing::write_all_in_time(stream, buffer, config.write_timeout)
             .await
             .map_err(|_| NetworkError::SendFailed("write timeout".to_string()))?
             .map_err(|e| NetworkError::SendFailed(format!("write failed: {}", e)))?;
@@ -1377,6 +1392,15 @@ impl NodeMessageRouter {
             .map_err(|e| NetworkError::SendFailed(format!("flush failed: {}", e)))?;
 
         Ok(())
+    }
+}
+
+impl Drop for NodeMessageRouter {
+    fn drop(&mut self) {
+        // Stop the workers without waiting for them. After an explicit
+        // shutdown() the channel is closed and this does nothing.
+        let (tx, _) = oneshot::channel();
+        let _ = self.command_tx.send(TransportCommand::Shutdown(tx));
     }
 }
 
@@ -1513,8 +1537,9 @@ impl RaftMessageSender for ShardRaftAdapter {
         })
     }
 
-    fn remove_peer(&self, id: NodeId) {
-        self.router.remove_peer(id);
+    fn remove_peer(&self, _id: NodeId) {
+        // The connection is shared with the main Raft group and every other
+        // shard. A peer that leaves this shard's group may still serve those.
     }
 
     fn get_peer(&self, id: NodeId) -> Option<SocketAddr> {
@@ -1581,6 +1606,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_peer_added_right_after_its_removal_stays() {
+        let router = NodeMessageRouter::with_defaults(1);
+        let addr: SocketAddr = "127.0.0.1:9001".parse().unwrap();
+        router.add_peer(2, addr).await;
+        router.remove_peer(2);
+        assert!(!router.has_peer(2));
+        router.add_peer(2, addr).await;
+
+        // Let the dispatcher process the removal
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(router.get_peer(2), Some(addr));
+        router.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn test_main_raft_adapter() {
         let router = Arc::new(NodeMessageRouter::with_defaults(1));
         let adapter = MainRaftAdapter::new(router.clone());
@@ -1607,5 +1647,54 @@ mod tests {
         assert_eq!(adapter.get_peer(2), Some(addr));
 
         router.shutdown().await;
+    }
+
+    /// A snapshot can take longer than the followers wait for a heartbeat, and the
+    /// connection to a peer is shared by all Raft groups.
+    #[tokio::test]
+    async fn test_large_message_does_not_hold_up_heartbeats() {
+        use crate::network::server::MAX_MESSAGE_SIZE;
+        use raft::prelude::MessageType;
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sender = NodeMessageRouter::with_defaults(1);
+        sender.add_peer(2, listener.local_addr().unwrap()).await;
+
+        let mut snapshot = RaftMessage {
+            msg_type: MessageType::MsgSnapshot,
+            from: 1,
+            to: 2,
+            ..Default::default()
+        };
+        snapshot.mut_snapshot().data = vec![0; MAX_MESSAGE_SIZE + 1].into();
+        sender.send_raft_message(snapshot).unwrap();
+        // Let it get ahead
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        sender
+            .send_raft_message(RaftMessage {
+                msg_type: MessageType::MsgHeartbeat,
+                from: 1,
+                to: 2,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let heartbeat_arrives = async {
+            let mut busy = Vec::new();
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let read = tokio::time::timeout(Duration::from_secs(1), stream.read_u32());
+                match read.await {
+                    Ok(Ok(len)) if len < 1000 => break,
+                    // Read no further, as if the network was slow
+                    _ => busy.push(stream),
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(4), heartbeat_arrives)
+            .await
+            .expect("the heartbeat should not wait for the snapshot");
+        sender.shutdown().await;
     }
 }

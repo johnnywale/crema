@@ -35,8 +35,8 @@ use crate::types::NodeId;
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
-use tracing::{debug, error, info};
+use std::time::{Duration, Instant};
+use tracing::{debug, error, info, warn};
 
 /// Recovery statistics.
 #[derive(Debug, Clone, Default)]
@@ -86,6 +86,10 @@ pub struct ShardRecoveryCoordinator {
     storage_manager: Arc<ShardStorageManager>,
     /// Recovery stats.
     stats: RwLock<RecoveryStats>,
+    /// Default TTL of the recovered shards.
+    default_ttl: Option<Duration>,
+    /// Default time-to-idle of the recovered shards.
+    default_tti: Option<Duration>,
 }
 
 impl ShardRecoveryCoordinator {
@@ -95,7 +99,17 @@ impl ShardRecoveryCoordinator {
             node_id,
             storage_manager,
             stats: RwLock::new(RecoveryStats::default()),
+            default_ttl: None,
+            default_tti: None,
         }
+    }
+
+    /// Set the default expiration of the recovered shards, which is not saved with
+    /// them.
+    pub fn with_default_expiration(mut self, ttl: Option<Duration>, tti: Option<Duration>) -> Self {
+        self.default_ttl = ttl;
+        self.default_tti = tti;
+        self
     }
 
     /// Perform full recovery, returning recovered shards.
@@ -183,9 +197,13 @@ impl ShardRecoveryCoordinator {
         );
 
         // Register shard with storage manager
-        let shard_config = ShardConfig::new(shard_id, metadata.total_shards)
-            .with_replicas(metadata.replicas)
-            .with_max_capacity(metadata.max_capacity);
+        let shard_config = ShardConfig {
+            default_ttl: self.default_ttl,
+            default_tti: self.default_tti,
+            ..ShardConfig::new(shard_id, metadata.total_shards)
+                .with_replicas(metadata.replicas)
+                .with_max_capacity(metadata.max_capacity)
+        };
 
         self.storage_manager.register_shard(&shard_config);
 
@@ -215,29 +233,41 @@ impl ShardRecoveryCoordinator {
         };
         shard.set_state(state);
 
-        // Find and load latest snapshot
+        // Load the latest snapshot, or an older one if its file is damaged
         let mut entries_loaded = 0u64;
         let mut snapshot_info = None;
+        let mut load_error = None;
 
-        match self.storage_manager.find_latest_snapshot(shard_id)? {
-            Some(info) => {
-                info!(
-                    shard_id = shard_id,
-                    raft_index = info.raft_index,
-                    entry_count = info.entry_count,
-                    "Found snapshot to recover from"
-                );
+        for info in self.storage_manager.list_snapshots(shard_id)? {
+            info!(
+                shard_id = shard_id,
+                raft_index = info.raft_index,
+                entry_count = info.entry_count,
+                "Found snapshot to recover from"
+            );
 
-                entries_loaded = self
-                    .storage_manager
-                    .load_snapshot(shard_id, &info, shard.storage())
-                    .await?;
-
-                snapshot_info = Some(info);
+            match self
+                .storage_manager
+                .load_snapshot(shard_id, &info, shard.storage())
+                .await
+            {
+                Ok(loaded) => {
+                    entries_loaded = loaded;
+                    snapshot_info = Some(info);
+                    break;
+                }
+                Err(e) => {
+                    warn!(shard_id, path = ?info.path, error = %e, "Failed to load snapshot");
+                    // It may have been loaded halfway
+                    shard.storage().invalidate_all();
+                    load_error = Some(e);
+                }
             }
-            None => {
-                debug!(shard_id = shard_id, "No snapshot found, starting fresh");
-            }
+        }
+        match (&snapshot_info, load_error) {
+            (Some(_), _) => {}
+            (None, Some(e)) => return Err(e),
+            (None, None) => debug!(shard_id = shard_id, "No snapshot found, starting fresh"),
         }
 
         let shard = Arc::new(shard);
@@ -407,5 +437,62 @@ mod tests {
             .unwrap();
 
         assert!(!coordinator.has_shards_to_recover());
+    }
+
+    #[tokio::test]
+    async fn test_recovery_falls_back_and_keeps_default_ttl() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = ShardStorageConfig::new(temp_dir.path());
+        let storage_manager = Arc::new(ShardStorageManager::new(config, 1).unwrap());
+        let shard_config = ShardConfig::new(0, 1);
+        storage_manager.register_shard(&shard_config);
+
+        let shard = Shard::new(shard_config).await.unwrap();
+        let mut last_path = None;
+        for index in 1..=2 {
+            for i in 0..100 {
+                let value = format!("value{}", index);
+                shard
+                    .put(format!("k{}", i).into(), value.into())
+                    .await
+                    .unwrap();
+            }
+            let info = storage_manager
+                .create_snapshot(0, shard.storage(), index, 1)
+                .await
+                .unwrap();
+            last_path = Some(info.path);
+        }
+        // Cut the newer snapshot in half
+        let path = last_path.unwrap();
+        let content = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &content[..content.len() / 2]).unwrap();
+
+        storage_manager
+            .save_shard_metadata(PersistedShardMetadata {
+                shard_id: 0,
+                total_shards: 1,
+                replicas: 1,
+                max_capacity: 1000,
+                state: "active".to_string(),
+                leader: Some(1),
+                members: vec![1],
+                term: 1,
+                commit_index: 2,
+                applied_index: 2,
+                last_snapshot_index: 2,
+                last_snapshot_term: 1,
+            })
+            .unwrap();
+
+        let coordinator = ShardRecoveryCoordinator::new(1, storage_manager)
+            .with_default_expiration(Some(Duration::from_millis(300)), None);
+        let recovered = coordinator.recover_all().await.unwrap();
+        let shard = &recovered[&0].shard;
+        assert_eq!(recovered[&0].entries_loaded, 100);
+        assert_eq!(shard.get(b"k0").await, Some("value1".into()));
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(shard.get(b"k0").await, None);
     }
 }
